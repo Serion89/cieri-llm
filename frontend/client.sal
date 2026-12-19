@@ -1,0 +1,14 @@
+module cieri.frontend.client;
+
+// Stream Header Import Syntax (Canonical Salivo)
+><salivo.std.browser::{domById, domSetText};
+
+/// Sovereign Cieri WebAssembly Client Core
+/// Compiled to build/client.wasm via: sf build frontend/client.sal --target wasm32
+pub func main() -> int {
+    let badge = domById("engine-wasm-badge");
+    if (badge > 0) {
+        domSetText(badge, "SALIVO WASM: ONLINE");
+    }
+    return 0;
+}
