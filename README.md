@@ -133,16 +133,6 @@ Large binaries (`*.gguf`, `*.safetensors`) are excluded via `.gitignore`.
   <table>
     <tr>
       <td align="center" width="240">
-        <a href="https://github.com/Serion89">
-          <img src="https://avatars.githubusercontent.com/u/205588838?v=4" width="96" height="96" alt="Serion" /><br />
-          <sub><b>Serion</b> (@Serion89)</sub>
-        </a><br />
-        <img src="https://img.shields.io/badge/Role-Creator%20%26%20Owner-0ea5e9?style=flat-square" alt="Creator & Owner" /><br />
-        <a href="https://github.com/Serion89">
-          <img src="https://img.shields.io/badge/GitHub-Serion89-181717?style=flat-square&logo=github" alt="Serion89" />
-        </a>
-      </td>
-      <td align="center" width="240">
         <a href="https://github.com/Ciel-441">
           <img src="https://avatars.githubusercontent.com/u/327354846?v=4" width="96" height="96" alt="Ciel" /><br />
           <sub><b>Ciel</b> (@Ciel-441)</sub>
@@ -150,6 +140,16 @@ Large binaries (`*.gguf`, `*.safetensors`) are excluded via `.gitignore`.
         <img src="https://img.shields.io/badge/Role-Co--Owner%20%26%20Maintainer-8b5cf6?style=flat-square" alt="Co-Owner & Maintainer" /><br />
         <a href="https://github.com/Ciel-441">
           <img src="https://img.shields.io/badge/GitHub-Ciel--441-181717?style=flat-square&logo=github" alt="Ciel-441" />
+        </a>
+      </td>
+      <td align="center" width="240">
+        <a href="https://github.com/Serion89">
+          <img src="https://avatars.githubusercontent.com/u/205588838?v=4" width="96" height="96" alt="Serion" /><br />
+          <sub><b>Serion</b> (@Serion89)</sub>
+        </a><br />
+        <img src="https://img.shields.io/badge/Role-Creator%20%26%20Owner-0ea5e9?style=flat-square" alt="Creator & Owner" /><br />
+        <a href="https://github.com/Serion89">
+          <img src="https://img.shields.io/badge/GitHub-Serion89-181717?style=flat-square&logo=github" alt="Serion89" />
         </a>
       </td>
     </tr>
