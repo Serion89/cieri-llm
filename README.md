@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Backend-llama.cpp%20%2B%20Kiln-ff6e1e?style=flat-square" alt="Backend" />
   <img src="https://img.shields.io/badge/VRAM-~4.8%20GB%20(RTX%204060)-10b981?style=flat-square" alt="VRAM" />
   <img src="https://img.shields.io/badge/UI-Pure%20Salivo%20(WASM%20%2B%20Native)-6366f1?style=flat-square" alt="UI" />
+  <a href="https://huggingface.co/serion78/cieri-7b-salivo"><img src="https://img.shields.io/badge/Hugging%20Face-serion78%2Fcieri--7b--salivo-ffcc4d?style=flat-square&logo=huggingface&logoColor=black" alt="Hugging Face" /></a>
 </p>
 
 ---
@@ -121,9 +122,14 @@ cieri-llm/
 ---
 
 ## Model Weights Hosting
-Large binaries (`*.gguf`, `*.safetensors`) are excluded via `.gitignore`.
-- **LoRA adapters (`~40 MB`) & 1.5B GGUF (`~1.2 GB`)** fit cleanly on **GitHub Releases** (free, up to 2 GB per file).
-- **7B base GGUF (`~4.22 GB` `IQ4_XS`)** is best hosted on **Hugging Face** (free, up to 50 GB per file).
+Large binaries (`*.gguf`, `*.safetensors`) are excluded via `.gitignore` and hosted free on:
+- **Hugging Face (Full 7B `IQ4_XS` + Both LoRA Adapters)**: https://huggingface.co/serion78/cieri-7b-salivo
+- **GitHub Releases (`v0.2.0-7b` — Both `40.4 MB` LoRA Adapters)**: https://github.com/Serion89/cieri-llm/releases/tag/v0.2.0-7b
+
+```powershell
+# Download 7B base + Salivo LoRA adapters in one command
+hf download serion78/cieri-7b-salivo --local-dir cieri_salivo_model/7b
+```
 
 ---
 
