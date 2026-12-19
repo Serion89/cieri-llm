@@ -1,0 +1,55 @@
+# Build and binary artifacts
+build/
+dist/
+*.exe
+*.wasm
+*.obj
+*.pdb
+*.ll
+*.bc
+*.o
+*.a
+*.lib
+
+# Python cache & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+
+# Model weights, GGUF binaries, LoRA checkpoints (host on GitHub Releases / Hugging Face)
+cieri_salivo_model/
+cieri_tokenizer/
+checkpoints/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Large generated datasets (>100 MB rejected by GitHub)
+datasets/fim_part1.jsonl
+datasets/fim_part2.jsonl
+datasets/instruct_sft.jsonl
+datasets/pretrain_corpus.jsonl
+datasets/cieri_cycle2_architectures_cot.jsonl
+datasets/cieri_deep_cot_longform.jsonl
+corpus/to_train_llm_from_scratch/
+
+# Scratch, caches, logs, and backup files
+.cache/
+scratch/
+*.log
+*.bak
+*.swp
+*~
+
+# Personal long-term memory saved by the assistant
+memory.json
+
+# IDE / System
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

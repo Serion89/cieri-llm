@@ -1,0 +1,15 @@
+[package]
+name = "cieri_fullstack"
+version = "1.5.0"
+edition = "2026"
+description = "Sovereign Cieri-1.5B Pure Salivo Full-Stack Application: Native Server + WebAssembly Client"
+
+[[bin]]
+name = "cieri_server"
+path = "backend/server.sal"
+
+[scripts]
+dev = "cmd /c run.bat"
+build = "cmd /c \"sf build frontend/client.sal --target wasm32 -O 2 && sf build backend/server.sal\""
+start = "build\\server.exe"
+

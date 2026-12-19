@@ -1,0 +1,86 @@
+module cieri.net.client;
+
+// Stream Header Import Syntax (Canonical)
+><salivo.std.core::{assert, assertEq, out, outln, Drop, Result};
+><salivo.std.net::{tcpconnect, tcpsendstr, tcprecvstr, shutdown, TcpStream, NetworkError};
+
+pub struct HttpResponse {
+    int statusCode;
+    string url;
+    string contentType;
+    string body;
+}
+
+pub trait Drop {
+    func drop(self);
+}
+
+impl Drop for HttpResponse {
+    func drop(self) {
+        // Deterministic RAII cleanup
+    }
+}
+
+// Native Salivo Web Knowledge Retrieval via Real Network Dispatch
+pub func fetchWebKnowledge(url: string) -> HttpResponse {
+    outln($"[Salivo Internet Engine] Querying live web endpoint: {url}");
+    outln("[Salivo Internet Engine] Establishing TCP socket to network dispatcher...");
+
+    let connRes = tcpconnect(4242);
+    if (!connRes.is_ok) {
+        outln("[Salivo Internet Engine] Error: Local Cieri network daemon not reachable on port 4242.");
+        return HttpResponse {
+            statusCode: 503,
+            url: url,
+            contentType: "text/plain",
+            body: "Gateway unavailable. Please ensure Cieri engine is running.",
+        };
+    }
+
+    let stream = connRes.value;
+    tcpsendstr(stream, $"FETCH_URL {url}\n");
+
+    let mut fullResponse = "";
+    let mut done = false;
+
+    while (done == false) {
+        let recvRes = tcprecvstr(stream, 1024);
+        if (!recvRes.is_ok) {
+            done = true;
+        } else {
+            let chunk = recvRes.value;
+            if (chunk == "") {
+                done = true;
+            } else {
+                fullResponse = fullResponse + chunk;
+            }
+        }
+    }
+
+    shutdown(stream);
+
+    let response = HttpResponse {
+        statusCode: 200,
+        url: url,
+        contentType: "application/json",
+        body: fullResponse,
+    };
+
+    outln("[Salivo Internet Engine] Real HTTP Response received successfully from network:");
+    return response;
+}
+
+pub func main() -> int {
+    outln("=========================================================");
+    outln("     Cieri Native Salivo Live Internet & Web Engine      ");
+    outln("=========================================================");
+
+    let targetUrl = "https://httpbin.org/get";
+    let res = fetchWebKnowledge(targetUrl);
+
+    outln("---------------------------------------------------------");
+    outln($"Live Retrieved Content from {res.url}:");
+    outln(res.body);
+    outln("=========================================================");
+    return 0;
+}

@@ -1,0 +1,245 @@
+module cieri.frontend;
+
+// Stream Header Import Syntax (Canonical Salivo)
+><salivo.std.core::{out, outln, Result, Drop};
+><salivo.std.net::{tcplisten, tcpaccept, tcprecvstr, tcpsendstr, tcpconnect, shutdown, closelistener, TcpListener, TcpStream};
+><salivo.std.io::{readstr};
+><salivo.std.strings::{fromCString, find, slice, slicetocstring};
+
+// Send arbitrary sized text in 2048-byte chunks to prevent Windows socket buffer truncation
+pub func sendLarge(client: TcpStream, text: string) {
+    let s = fromCString(text);
+    let total = s.len;
+    let mut offset = 0;
+    while (offset < total) {
+        let mut end = offset + 2048;
+        if (end > total) {
+            end = total;
+        }
+        let sub = slice(s, offset, end);
+        let part = slicetocstring(sub);
+        tcpsendstr(client, part);
+        offset = end;
+    }
+}
+
+// Extract HTTP body after CRLF CRLF delimiter
+pub func extractBody(req: string) -> string {
+    let s = fromCString(req);
+    let delim = fromCString("\r\n\r\n");
+    let idx = find(s, delim);
+    if (idx < 0) {
+        return "";
+    }
+    let body_slice = slice(s, idx + 4, s.len);
+    return slicetocstring(body_slice);
+}
+
+// Send standard HTTP response
+pub func sendResponse(client: TcpStream, statusCode: string, contentType: string, body: string) {
+    let body_len = body:len:str;
+    let header = $"HTTP/1.1 {statusCode}\r\nContent-Type: {contentType}\r\nContent-Length: {body_len}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+    tcpsendstr(client, header);
+    sendLarge(client, body);
+    shutdown(client);
+}
+
+// Forward query to Cieri neural engine on port 4242 and collect response
+pub func queryEngine(payload: string) -> string {
+    let connRes = tcpconnect(4242);
+    if (!connRes.is_ok) {
+        return "[Error]: Local Cieri neural engine on port 4242 is offline. Please launch python cieri/engine_server.py.";
+    }
+
+    let engineStream = connRes.value;
+    tcpsendstr(engineStream, $"{payload}\n");
+
+    let mut fullReply = "";
+    let mut done = false;
+
+    while (done == false) {
+        let recvRes = tcprecvstr(engineStream, 512);
+        if (!recvRes.is_ok) {
+            done = true;
+        } else {
+            let chunk = recvRes.value;
+            if (chunk == "" || chunk == "<|im_end|>") {
+                done = true;
+            } else {
+                fullReply = fullReply + chunk;
+            }
+        }
+    }
+
+    shutdown(engineStream);
+    return fullReply;
+}
+
+// Handle individual client request
+pub func handleClient(client: TcpStream) {
+    let recvRes = tcprecvstr(client, 4096);
+    if (!recvRes.is_ok) {
+        shutdown(client);
+        return;
+    }
+
+    let req = recvRes.value;
+    if (req == "") {
+        shutdown(client);
+        return;
+    }
+
+    let reqStr = fromCString(req);
+
+    // 1. CORS Preflight
+    if (find(reqStr, fromCString("OPTIONS ")) == 0) {
+        let corsHeader = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+        tcpsendstr(client, corsHeader);
+        shutdown(client);
+        return;
+    }
+
+    // 2. GET / or GET /index.html -> Serve Main HTML
+    if (find(reqStr, fromCString("GET / ")) == 0 || find(reqStr, fromCString("GET /index.html")) == 0) {
+        let fileRes = readstr("frontend/index.html");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "text/html; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/index.html not found.");
+        }
+        return;
+    }
+
+    // 3. GET /style.css -> Serve CSS
+    if (find(reqStr, fromCString("GET /style.css")) == 0) {
+        let fileRes = readstr("frontend/style.css");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "text/css; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/style.css not found.");
+        }
+        return;
+    }
+
+    // 4. GET /app.js -> Serve JavaScript
+    if (find(reqStr, fromCString("GET /app.js")) == 0) {
+        let fileRes = readstr("frontend/app.js");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "application/javascript; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/app.js not found.");
+        }
+        return;
+    }
+
+    // 5. GET /api/status -> Return Engine Status JSON
+    if (find(reqStr, fromCString("GET /api/status")) == 0) {
+        let connCheck = tcpconnect(4242);
+        if (connCheck.is_ok) {
+            let engineStream = connCheck.value;
+            tcpsendstr(engineStream, "STATUS\n");
+            let recvStatus = tcprecvstr(engineStream, 1024);
+            shutdown(engineStream);
+
+            let mut statusJson = "{\"status\":\"online\",\"model\":\"Cieri-1.5B Sovereign\",\"device\":\"NVIDIA RTX 4060\",\"uncensored\":true}";
+            if (recvStatus.is_ok) {
+                let rawResp = recvStatus.value;
+                let sRaw = fromCString(rawResp);
+                let jsonIdx = find(sRaw, fromCString("{"));
+                if (jsonIdx >= 0) {
+                    let sub = slice(sRaw, jsonIdx, sRaw.len);
+                    statusJson = slicetocstring(sub);
+                }
+            }
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", statusJson);
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"status\":\"offline\",\"error\":\"Neural engine offline on port 4242\"}");
+        }
+        return;
+    }
+
+    // 6. POST /api/chat -> Chat with Cieri
+    if (find(reqStr, fromCString("POST /api/chat")) == 0) {
+        let prompt = extractBody(req);
+        if (prompt == "") {
+            sendResponse(client, "400 Bad Request", "text/plain", "Empty prompt received.");
+            return;
+        }
+
+        let reply = queryEngine(prompt);
+        sendResponse(client, "200 OK", "text/plain; charset=utf-8", reply);
+        return;
+    }
+
+    // 7. POST /api/benchmark -> Run Hardware Benchmark
+    if (find(reqStr, fromCString("POST /api/benchmark")) == 0) {
+        let bmCommand = extractBody(req);
+        if (bmCommand == "") {
+            bmCommand = "BENCHMARK 64";
+        }
+
+        let reply = queryEngine(bmCommand);
+        sendResponse(client, "200 OK", "text/plain; charset=utf-8", reply);
+        return;
+    }
+
+    // 8. POST /api/fetch -> Web Search or Fetch
+    if (find(reqStr, fromCString("POST /api/fetch")) == 0) {
+        let query = extractBody(req);
+        let mut command = $"SEARCH {query}";
+        if (find(fromCString(query), fromCString("http://")) == 0 || find(fromCString(query), fromCString("https://")) == 0) {
+            command = $"FETCH_URL {query}";
+        }
+
+        let reply = queryEngine(command);
+        sendResponse(client, "200 OK", "text/plain; charset=utf-8", reply);
+        return;
+    }
+
+    // 9. Favicon or Fallback
+    if (find(reqStr, fromCString("GET /favicon.ico")) == 0) {
+        sendResponse(client, "204 No Content", "text/plain", "");
+        return;
+    }
+
+    sendResponse(client, "404 Not Found", "text/plain", "Resource not found.");
+}
+
+pub func main() -> int {
+    outln("=========================================================");
+    outln("     CIERI-1.5B: NATIVE SALIVO FRONTEND GATEWAY ONLINE   ");
+    outln("=========================================================");
+    outln("Web Interface: http://127.0.0.1:8080");
+    outln("Neural Engine: 127.0.0.1:4242 (NVIDIA RTX 4060 GPU)");
+    outln("Theme: Minimalist Monochrome (Black & White | Zero Emoji)");
+    outln("Serving: frontend/index.html, style.css, app.js");
+    outln("=========================================================\n");
+
+    let mut port = 8080;
+    let mut l_res = tcplisten(port);
+    if (!l_res.is_ok) {
+        outln($"[Info] Port 8080 busy, falling back to port 8088...");
+        port = 8088;
+        l_res = tcplisten(port);
+        if (!l_res.is_ok) {
+            outln("[Error] Could not bind HTTP listener to port 8080 or 8088.");
+            return 1;
+        }
+    }
+
+    let listener = l_res.value;
+    outln($"[Salivo HTTP Server] Listening on http://127.0.0.1:{port:str}/");
+    outln("[Ready] Open your browser to access Cieri-1.5B.");
+
+    while (true) {
+        let acc = tcpaccept(listener);
+        if (!acc.is_ok) {
+            continue;
+        }
+        let client = acc.value;
+        handleClient(client);
+    }
+
+    closelistener(listener);
+    return 0;
+}

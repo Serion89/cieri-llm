@@ -1,0 +1,75 @@
+module cieri.runtime;
+
+// Stream Header Import Syntax (Canonical)
+><salivo.std.core::{out, outln, input, Drop, Result};
+><salivo.std.net::{tcpconnect, tcpsendstr, tcprecvstr, shutdown, TcpStream, NetworkError};
+
+pub struct CieriSession {
+    TcpStream stream;
+    bool isActive;
+}
+
+pub trait Drop {
+    func drop(self);
+}
+
+impl Drop for CieriSession {
+    func drop(self) {
+        if (self.isActive == true) {
+            shutdown(self.stream);
+        }
+    }
+}
+
+pub func main() -> int {
+    outln("=========================================================");
+    outln("       CIERI-1.5B: Native Salivo AI Companion       ");
+    outln("=========================================================");
+    outln("Model: Cieri-1.5B Sovereign (1.54 Billion Parameters)");
+    outln("VRAM: ~2.88 GB on RTX 4060 | Zero Cloud Dependencies");
+    outln("Zero Corporate Safety Rails | 100% Uncensored AI Companion\n");
+    outln("Connecting to local Cieri-1.5B neural engine (port 4242)...");
+
+    outln("Ready for chat & Salivo programming. (Type 'exit' to quit)\n");
+
+    while (true) {
+        out("You > ");
+        let prompt = input();
+        if (prompt == "exit" || prompt == "quit" || prompt == "") {
+            outln("\nCieri-1.5B: Goodbye! Happy coding in Salivo!");
+            break;
+        }
+
+        let connRes = tcpconnect(4242);
+        if (!connRes.is_ok) {
+            outln("[Error] Could not connect to local Cieri-1.5B engine on port 4242. Is start_engine.bat running?");
+            continue;
+        }
+        let session = CieriSession {
+            stream: connRes.value,
+            isActive: true,
+        };
+        tcpsendstr(session.stream, $"{prompt}\n");
+        out("\nCieri-1.5B > ");
+
+        let mut done = false;
+        while (done == false) {
+            let recvRes = tcprecvstr(session.stream, 256);
+            if (!recvRes.is_ok) {
+                done = true;
+            } else {
+                let chunk = recvRes.value;
+                if (chunk == "") {
+                    done = true;
+                } else if (chunk == "<|im_end|>") {
+                    done = true;
+                } else {
+                    out(chunk);
+                }
+            }
+        }
+        outln("\n");
+    }
+
+    return 0;
+}

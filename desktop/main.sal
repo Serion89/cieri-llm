@@ -1,0 +1,99 @@
+module cieri.desktop.main;
+
+// Stream Header Imports (Canonical Salivo)
+><salivo.std.core::{outln};
+><salivo.std.process::{system, exit, cwd};
+><salivo.std.net::{tcpconnect, shutdown, TcpStream};
+><salivo.std.runtime::{sleep};
+><salivo.std.fs::{pathExists};
+
+/// Check if a TCP port is responding locally
+pub func checkPort(port: int) -> bool {
+    let connRes = tcpconnect(port);
+    if (connRes.is_ok) {
+        let stream = connRes.value;
+        shutdown(stream);
+        return true;
+    }
+    return false;
+}
+
+/// Start background Python neural engine if not already online
+pub func ensureEngine() {
+    if (checkPort(4242)) {
+        outln("[Cieri Desktop] Neural engine already online on port 4242.");
+        return;
+    }
+    outln("[Cieri Desktop] Starting neural engine daemon...");
+    let mut cmd = "start /b python cieri/engine_server.py";
+    if (pathExists("engine\\cieri_engine.exe")) {
+        cmd = "start /b engine\\cieri_engine.exe";
+    } else if (pathExists("cieri_engine.exe")) {
+        cmd = "start /b cieri_engine.exe";
+    }
+    let ret = system(cmd);
+    // Wait for engine port to become available (up to 15 seconds)
+    for (let mut i = 0; i < 30; i = i + 1) {
+        let s = sleep(500);
+        if (checkPort(4242)) {
+            outln("[Cieri Desktop] Neural engine connected.");
+            return;
+        }
+    }
+    outln("[Cieri Desktop] Neural engine is configuring for first run...");
+    if (pathExists("scripts\\setup_environment.bat")) {
+        let r = system("start scripts\\setup_environment.bat");
+    }
+}
+
+/// Start Salivo HTTP web server if not already running
+pub func ensureServer() {
+    if (checkPort(8080)) {
+        outln("[Cieri Desktop] Web server already online on port 8080.");
+        return;
+    }
+    outln("[Cieri Desktop] Starting Salivo native web server...");
+    let mut cmd = "start /b server.exe";
+    if (pathExists("build\\server.exe")) {
+        cmd = "start /b build\\server.exe";
+    }
+    let ret = system(cmd);
+    for (let mut i = 0; i < 10; i = i + 1) {
+        let s = sleep(300);
+        if (checkPort(8080)) {
+            outln("[Cieri Desktop] Web server connected on http://127.0.0.1:8080.");
+            return;
+        }
+    }
+}
+
+/// Launch native application window (frameless app mode)
+pub func launchAppWindow() -> int {
+    outln("[Cieri Desktop] Spawning Cieri sovereign application window...");
+    
+    // Check primary Edge application paths
+    let mut edgeCmd = "msedge";
+    if (pathExists("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe")) {
+        edgeCmd = "\"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe\"";
+    } else if (pathExists("C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe")) {
+        edgeCmd = "\"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe\"";
+    }
+
+    let cmd = $"{edgeCmd} --app=\"http://127.0.0.1:8080\" --window-size=1280,820 --window-name=\"Cieri\" --user-data-dir=\"%LOCALAPPDATA%\\Cieri\\Profile\"";
+    let res = system(cmd);
+    return res;
+}
+
+pub func main() -> int {
+    outln("=========================================================");
+    outln("               CIERI DESKTOP RUNNER (SALIVO)             ");
+    outln("=========================================================");
+
+    ensureEngine();
+    ensureServer();
+
+    let exitCode = launchAppWindow();
+    outln($"[Cieri Desktop] Application session completed with code {exitCode:str}.");
+
+    return 0;
+}
