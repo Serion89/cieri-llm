@@ -1,0 +1,4 @@
+# Continue.dev Context & Knowledge Vault
+
+This project utilizes an Obsidian Knowledge Brain in `.forge/brain/`.
+Always consult `.forge/brain/architecture.md` and `.forge/brain/decisions.md` for architectural context.

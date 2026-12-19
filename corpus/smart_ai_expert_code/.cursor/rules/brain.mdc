@@ -1,0 +1,14 @@
+---
+description: Obsidian Knowledge Brain vault instructions for Cursor
+globs: *
+alwaysApply: true
+---
+
+# Obsidian Knowledge Brain Integration
+
+This project maintains persistent system context in `.forge/brain/`:
+- System Architecture: `.forge/brain/architecture.md`
+- Architectural Decisions: `.forge/brain/decisions.md`
+- Tasks & Dev Log: `.forge/brain/tasks.md`
+
+Always respect decisions recorded in these files and log new architectural changes.

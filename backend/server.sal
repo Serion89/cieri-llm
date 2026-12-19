@@ -1,0 +1,417 @@
+module cieri.backend.server;
+
+// Stream Header Import Syntax (Canonical Salivo)
+><salivo.std.core::{outln};
+><salivo.std.net::{tcplisten, tcpaccept, tcprecvstr, tcpsendstr, tcpsendbuf, tcpconnect, shutdown, closelistener, TcpListener, TcpStream};
+><salivo.std.io::{readstr};
+><salivo.std.strings::{fromCString, find, slice, slicetocstring, lower};
+><salivo.std.fs::{open, close, read, meta, pathExists, File};
+><salivo.std.mem::{allocate, deallocate};
+
+/// =============================================================================
+/// CIERI-1.5B SALIVO WEB SERVER
+///
+/// Serves the frontend and forwards chat requests to the neural engine
+/// (cieri/engine_server.py on port 4242).
+/// =============================================================================
+
+/// Forward one request line to the Cieri neural engine (port 4242). Returns "" when the engine is offline.
+pub func queryEngine(payload: string) -> string {
+    let connRes = tcpconnect(4242);
+    if (!connRes.is_ok) {
+        return "";
+    }
+    let stream = connRes.value;
+    tcpsendstr(stream, $"{payload}\n");
+    let mut fullReply = "";
+    let mut done = false;
+    while (done == false) {
+        let recvRes = tcprecvstr(stream, 4096);
+        if (!recvRes.is_ok || recvRes.value == "") {
+            done = true;
+        } else {
+            fullReply = fullReply + recvRes.value;
+        }
+    }
+    shutdown(stream);
+    return fullReply;
+}
+
+/// Stream engine tokens to the browser as they arrive. No Content-Length: the body ends when the
+/// connection closes. When the browser disconnects (Stop button), closing the engine socket halts generation.
+pub func streamChat(client: TcpStream, payload: string) {
+    let connRes = tcpconnect(4242);
+    if (!connRes.is_ok) {
+        sendResponse(client, "503 Service Unavailable", "text/plain; charset=utf-8", "Cieri neural engine is offline (port 4242). Start it with start_engine.bat, wait for it to load, then retry.");
+        return;
+    }
+    let engine = connRes.value;
+    tcpsendstr(engine, $"{payload}\n");
+    tcpsendstr(client, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
+    let mut done = false;
+    while (done == false) {
+        let recvRes = tcprecvstr(engine, 4096);
+        if (!recvRes.is_ok || recvRes.value == "") {
+            done = true;
+        } else {
+            let sent = tcpsendstr(client, recvRes.value);
+            if (!sent.is_ok) {
+                done = true;
+            }
+        }
+    }
+    shutdown(engine);
+    shutdown(client);
+}
+
+// Parse the Content-Length header (0 when missing)
+pub func contentLength(req: string) -> int {
+    let s = lower(fromCString(req));
+    let idx = find(s, fromCString("content-length:"));
+    if (idx < 0) {
+        return 0;
+    }
+    let rest = fromCString(slicetocstring(slice(s, idx + 15, s.len)));
+    let end = find(rest, fromCString("\r\n"));
+    if (end < 0) {
+        return 0;
+    }
+    return strint(trim(slicetocstring(slice(rest, 0, end))));
+}
+
+// Send arbitrary sized text in 2048-byte chunks to prevent Windows socket buffer truncation
+pub func sendLarge(client: TcpStream, text: string) {
+    let s = fromCString(text);
+    let total = s.len;
+    let mut offset = 0;
+    while (offset < total) {
+        let mut end = offset + 2048;
+        if (end > total) {
+            end = total;
+        }
+        let sub = slice(s, offset, end);
+        let part = slicetocstring(sub);
+        tcpsendstr(client, part);
+        offset = end;
+    }
+}
+
+// Extract full HTTP body: large bodies (chat history, attached files) span many TCP packets
+pub func extractBody(client: TcpStream, req: string) -> string {
+    let s = fromCString(req);
+    let idx = find(s, fromCString("\r\n\r\n"));
+    if (idx < 0) {
+        return "";
+    }
+    let mut body = slicetocstring(slice(s, idx + 4, s.len));
+    let want = contentLength(req);
+    let mut done = false;
+    while (done == false && fromCString(body).len < want) {
+        let nextRecv = tcprecvstr(client, 65536);
+        if (!nextRecv.is_ok || nextRecv.value == "") {
+            done = true;
+        } else {
+            body = body + nextRecv.value;
+        }
+    }
+    return body;
+}
+
+// Send standard HTTP response
+pub func sendResponse(client: TcpStream, statusCode: string, contentType: string, body: string) {
+    let body_len = body:len:str;
+    let header = $"HTTP/1.1 {statusCode}\r\nContent-Type: {contentType}\r\nContent-Length: {body_len}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+    tcpsendstr(client, header);
+    sendLarge(client, body);
+    shutdown(client);
+}
+
+// Send binary file response
+pub func sendBinaryFile(client: TcpStream, filePath: string, contentType: string) -> bool {
+    let f = open(filePath, "rb");
+    if (f.id <= 0) {
+        return false;
+    }
+    let m = meta(f);
+    let size = m.size;
+    let buf = allocate(size, 8);
+    let n = read(f, buf, size);
+    close(f);
+
+    let sizeStr = size:str;
+    let header = $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {sizeStr}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    tcpsendstr(client, header);
+    tcpsendbuf(client, buf, n);
+    deallocate(buf, size, 8);
+    shutdown(client);
+    return true;
+}
+
+// Handle client request
+pub func handleClient(client: TcpStream) {
+    let recvRes = tcprecvstr(client, 65536);
+    if (!recvRes.is_ok) {
+        shutdown(client);
+        return;
+    }
+
+    let req = recvRes.value;
+    if (req == "") {
+        shutdown(client);
+        return;
+    }
+
+    let reqStr = fromCString(req);
+
+    // 1. CORS Preflight
+    if (find(reqStr, fromCString("OPTIONS ")) == 0) {
+        let corsHeader = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+        tcpsendstr(client, corsHeader);
+        shutdown(client);
+        return;
+    }
+
+    // 2. GET / or GET /index.html /terms /privacy -> Serve Main HTML
+    if (find(reqStr, fromCString("GET / ")) == 0 || find(reqStr, fromCString("GET /index.html")) == 0 || find(reqStr, fromCString("GET /terms")) == 0 || find(reqStr, fromCString("GET /privacy")) == 0) {
+        let fileRes = readstr("frontend/index.html");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "text/html; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/index.html not found.");
+        }
+        return;
+    }
+
+    // 3. GET /style.css -> Serve CSS
+    if (find(reqStr, fromCString("GET /style.css")) == 0) {
+        let fileRes = readstr("frontend/style.css");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "text/css; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/style.css not found.");
+        }
+        return;
+    }
+
+    // 3b. Favicons and Brand Assets
+    if (find(reqStr, fromCString("GET /favicon.svg")) == 0) {
+        let fileRes = readstr("frontend/favicon.svg");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "image/svg+xml; charset=utf-8", fileRes.value);
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /favicon.png")) == 0) {
+        if (sendBinaryFile(client, "frontend/favicon.png", "image/png")) {
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /favicon.ico")) == 0) {
+        if (sendBinaryFile(client, "frontend/favicon.ico", "image/x-icon")) {
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /assets/cieri-icon.svg")) == 0) {
+        let fileRes = readstr("frontend/assets/cieri-icon.svg");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "image/svg+xml; charset=utf-8", fileRes.value);
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /assets/cieri-logo.svg")) == 0) {
+        let fileRes = readstr("frontend/assets/cieri-logo.svg");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "image/svg+xml; charset=utf-8", fileRes.value);
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /assets/cieri-logo-white.png")) == 0) {
+        if (sendBinaryFile(client, "frontend/assets/cieri-logo-white.png", "image/png")) {
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /assets/cieri-logo-black.png")) == 0) {
+        if (sendBinaryFile(client, "frontend/assets/cieri-logo-black.png", "image/png")) {
+            return;
+        }
+    }
+    if (find(reqStr, fromCString("GET /assets/cieri-icon-192.png")) == 0) {
+        if (sendBinaryFile(client, "frontend/assets/cieri-icon-192.png", "image/png")) {
+            return;
+        }
+    }
+
+    // 4. GET /salivo_browser.mjs -> Serve Official Salivo WASM Host Runtime
+    if (find(reqStr, fromCString("GET /salivo_browser.mjs")) == 0) {
+        let fileRes = readstr("frontend/salivo_browser.mjs");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "application/javascript; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/salivo_browser.mjs not found.");
+        }
+        return;
+    }
+
+    // 5. GET /client.wasm -> Serve Compiled Salivo WebAssembly Client (Binary)
+    if (find(reqStr, fromCString("GET /client.wasm")) == 0) {
+        let f = open("build/client.wasm", "rb");
+        if (f.id <= 0) {
+            sendResponse(client, "404 Not Found", "text/plain", "build/client.wasm not found. Please compile frontend/client.sal first.");
+            return;
+        }
+
+        let m = meta(f);
+        let size = m.size;
+        let buf = allocate(size, 8);
+        let n = read(f, buf, size);
+        close(f);
+
+        let sizeStr = size:str;
+        let header = $"HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Length: {sizeStr}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        tcpsendstr(client, header);
+        tcpsendbuf(client, buf, n);
+        deallocate(buf, size, 8);
+        shutdown(client);
+        return;
+    }
+
+    // 4b. GET /visuals.mjs -> Diagram, chart and live-preview rendering for replies
+    if (find(reqStr, fromCString("GET /visuals.mjs")) == 0) {
+        let fileRes = readstr("frontend/visuals.mjs");
+        if (fileRes.is_ok) {
+            sendResponse(client, "200 OK", "application/javascript; charset=utf-8", fileRes.value);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/visuals.mjs not found.");
+        }
+        return;
+    }
+
+    // 5b. GET /vendor/mermaid.min.js -> Diagram renderer, loaded by the page only when a reply has a diagram
+    if (find(reqStr, fromCString("GET /vendor/mermaid.min.js")) == 0) {
+        let fileRes = readstr("frontend/vendor/mermaid.min.js");
+        if (fileRes.is_ok) {
+            let js = fileRes.value;
+            let jsLen = js:len:str;
+            tcpsendstr(client, $"HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {jsLen}\r\nCache-Control: max-age=604800\r\nConnection: close\r\n\r\n");
+            sendLarge(client, js);
+            shutdown(client);
+        } else {
+            sendResponse(client, "404 Not Found", "text/plain", "frontend/vendor/mermaid.min.js not found.");
+        }
+        return;
+    }
+
+    // 5c. GET /api/memory -> Facts the assistant remembers; POST /api/memory/forget (body: index) -> delete one
+    if (find(reqStr, fromCString("GET /api/memory")) == 0) {
+        let items = queryEngine("MEMORY");
+        if (items == "") {
+            sendResponse(client, "503 Service Unavailable", "application/json; charset=utf-8", "[]");
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", items);
+        }
+        return;
+    }
+    if (find(reqStr, fromCString("POST /api/memory/forget")) == 0) {
+        let index = extractBody(client, req);
+        let items = queryEngine($"FORGET {index}");
+        sendResponse(client, "200 OK", "application/json; charset=utf-8", items);
+        return;
+    }
+
+    // 6. GET /api/status -> Live engine status (proxied from port 4242)
+    if (find(reqStr, fromCString("GET /api/status")) == 0) {
+        let raw = fromCString(queryEngine("STATUS"));
+        let brace = find(raw, fromCString("{"));
+        if (brace < 0) {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"status\":\"offline\"}");
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", trim(slicetocstring(slice(raw, brace, raw.len))));
+        }
+        return;
+    }
+
+    // 6b. Desktop Window APIs: Minimize, Maximize/Restore, Close, State
+    if (find(reqStr, fromCString("POST /api/window/minimize")) == 0) {
+        let res = queryEngine("WINDOW MINIMIZE");
+        if (res == "") {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"ok\":false}");
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", res);
+        }
+        return;
+    }
+    if (find(reqStr, fromCString("POST /api/window/maximize")) == 0) {
+        let res = queryEngine("WINDOW MAXIMIZE");
+        if (res == "") {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"ok\":false}");
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", res);
+        }
+        return;
+    }
+    if (find(reqStr, fromCString("POST /api/window/close")) == 0) {
+        let res = queryEngine("WINDOW CLOSE");
+        sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"ok\":true,\"action\":\"closing\"}");
+        return;
+    }
+    if (find(reqStr, fromCString("GET /api/window/state")) == 0) {
+        let res = queryEngine("WINDOW STATE");
+        if (res == "") {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", "{\"ok\":true,\"maximized\":false,\"desktop\":false}");
+        } else {
+            sendResponse(client, "200 OK", "application/json; charset=utf-8", res);
+        }
+        return;
+    }
+
+    // 7. POST /api/chat -> Native Pure Salivo Reasoning Engine
+    if (find(reqStr, fromCString("POST /api/chat")) == 0) {
+        let prompt = extractBody(client, req);
+        if (prompt == "") {
+            sendResponse(client, "400 Bad Request", "text/plain", "Empty prompt received.");
+            return;
+        }
+
+        streamChat(client, prompt);
+        return;
+    }
+
+    sendResponse(client, "404 Not Found", "text/plain", "Resource not found.");
+}
+
+pub func main() -> int {
+    outln("=========================================================");
+    outln("            CIERI-1.5B SALIVO WEB SERVER                 ");
+    outln("=========================================================");
+    outln("Frontend: frontend/ (+ build/client.wasm)");
+    outln("Neural engine: 127.0.0.1:4242 (cieri/engine_server.py)");
+    outln("=========================================================\n");
+
+    let mut port = 8080;
+    let mut l_res = tcplisten(port);
+    if (!l_res.is_ok) {
+        outln($"[Info] Port 8080 busy, falling back to port 8088...");
+        port = 8088;
+        l_res = tcplisten(port);
+        if (!l_res.is_ok) {
+            outln("[Error] Could not bind HTTP listener to port 8080 or 8088.");
+            return 1;
+        }
+    }
+
+    let listener = l_res.value;
+    outln($"[Salivo Server] Listening on http://127.0.0.1:{port:str}/");
+    outln("[Ready] Open your browser to access Cieri-1.5B.");
+
+    while (true) {
+        let acc = tcpaccept(listener);
+        if (!acc.is_ok) {
+            continue;
+        }
+        let client = acc.value;
+        handleClient(client);
+    }
+
+    closelistener(listener);
+    return 0;
+}

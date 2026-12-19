@@ -1,0 +1,26 @@
+module corpus.smartcore.collections;
+
+pub struct IntVec {
+    pub data: Vec<int>,
+}
+
+impl Drop for IntVec {
+    func drop(self) {
+        let n = self.data.len();
+        if (n > 0) {
+            let last = self.data.get(n - 1);
+            outln($"Cleaning up {last:str}");
+        }
+    }
+}
+
+pub func main() -> int {
+    let mut v = Vec<int>::new();
+    v = vec![23, 47, 57];
+    let first = v.get(0);
+    outln($"Before: {first:str}");
+    v = vec_insert(v, 1, 37);
+    let middle = v.get(1);
+    outln($"After:  {middle:str}");
+    return 0;
+}

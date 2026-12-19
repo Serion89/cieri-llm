@@ -1,0 +1,9 @@
+# Cline & Roo Code Project Memory & Rules
+
+This project has an Obsidian Knowledge Brain vault in `.forge/brain/`.
+
+## Memory Vault Instructions:
+- Read `.forge/brain/architecture.md` at start of task for system context.
+- Check `.forge/brain/decisions.md` for accepted patterns and ADRs.
+- Update `.forge/brain/tasks.md` upon completion of user goals.
+- Maintain `[[wikilinks]]` between related notes and concepts.

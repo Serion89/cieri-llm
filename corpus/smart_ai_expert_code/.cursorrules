@@ -1,0 +1,9 @@
+# Cursor AI Project Guidelines & Knowledge Brain
+
+This project is indexed with an Obsidian Knowledge Brain vault in `.forge/brain/`.
+Follow these memory rules:
+
+1. Consult `.forge/brain/architecture.md` for architectural constraints, data flows, and design rules.
+2. Reference `.forge/brain/decisions.md` before refactoring or changing design patterns.
+3. Keep track of active features and progress in `.forge/brain/tasks.md`.
+4. Link notes and code using Obsidian-style `[[note-name]]` syntax.

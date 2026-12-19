@@ -1,0 +1,14 @@
+><salivo.std.core;
+><salivo.std.math;
+func main() -> int;
+{
+  outln("enter the number : );
+  let a = input():int;
+
+  outln("enter the second number : ")
+
+  let b =  input():int;
+
+  outln("choose what to do : + - \ * "); 
+   let c = input()
+}
