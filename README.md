@@ -11,7 +11,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Model-Qwen2.5--Coder--7B--IQ4__XS%20%2B%20LoRA-0ea5e9?style=flat-square" alt="Model" />
   <img src="https://img.shields.io/badge/Backend-llama.cpp%20%2B%20Kiln-ff6e1e?style=flat-square" alt="Backend" />
-  <img src="https://img.shields.io/badge/VRAM-~4.8%20GB%20(RTX%204060)-10b981?style=flat-square" alt="VRAM" />
+  <img src="https://img.shields.io/badge/VRAM-~5.2%20GB%20(RTX%204060)-10b981?style=flat-square" alt="VRAM" />
+  <img src="https://img.shields.io/badge/Context-32%2C768%20tokens-3b82f6?style=flat-square" alt="Context" />
   <img src="https://img.shields.io/badge/UI-Pure%20Salivo%20(WASM%20%2B%20Native)-6366f1?style=flat-square" alt="UI" />
   <a href="https://huggingface.co/serion78/cieri-7b-salivo"><img src="https://img.shields.io/badge/Hugging%20Face-serion78%2Fcieri--7b--salivo-ffcc4d?style=flat-square&logo=huggingface&logoColor=black" alt="Hugging Face" /></a>
 </p>
@@ -32,8 +33,10 @@ It wraps the model in a custom **engineering harness** tailored to the **Salivo*
 - **Adaptive `<think>` Reasoning**: automatically thinks step-by-step on code, Salivo, math, logic, and comparison questions (even when asked to reply with `"just the number"`), while staying fast on greetings and trivial format ops.
 - **Deep Debate Mode (`/deep` or UI `Debate` toggle)**: 3-stage **Proposer → Skeptical Critic → Judge** loop with deterministic Kiln `sf check` evidence fed to the Judge on code tasks.
 - **Test-Time Compute**: optional **Self-Consistency majority vote** (`CIERI_CONSISTENCY=3`) on math/logic prompts and **Best-of-N** compiler fallback (`CIERI_BEST_OF_N=3`) on code.
-- **Context Compaction**: collapses stale large tool outputs while keeping the newest tool output verbatim.
-- **Multi-Step Tool Chaining + 3-Round Auto-Repair**: up to `MAX_TOOL_STEPS=5` and `MAX_SALIVO_FIXES=3` automatic `sf check` repair rounds (works on both fenced and bare Salivo code).
+- **Interactive Tutor & Multi-Turn Continuity**: keeps Salivo context across follow-ups (`"what is this?"`), distinguishes teaching/follow-ups from code-writing requests, expands shorthand (`wap` = write a program, `n` = and), skips web searches on CS terms like `"binary search"`, never outputs placeholder sources on failed web searches, and guards against `<think>`-leakage stubs.
+- **`/compact` Command & 32K Context Window**: full native **`32,768`-token** window on 7B (`q8_0` KV cache, `~5.2 GB` VRAM on RTX 4060). Type `/compact [focus]` in the UI or CLI to summarize older turns into a lossless memory block while preserving visual scrollback and keeping recent turns verbatim.
+- **Multi-Step Tool Chaining + Kiln Auto-Fix & Repair**: up to `MAX_TOOL_STEPS=5`, deterministic 2-pass `autofix_salivo()` for exact compiler-reported `let mut` and `++`/`--` diagnostics, plus up to `MAX_SALIVO_FIXES=3` automatic `sf check` repair rounds (works on both fenced and bare Salivo code).
+- **Task-Adaptive Sampling & Live Defaults**: defaults to **`cieri-salivo-7b-lora-v2.gguf` at `lora_scale=0.4`** (configurable via `CIERI_LORA_SCALE` or disabled via `CIERI_LORA_PATH=none`), greedy (`temp=0.0`) for math/logic, `0.25` for code, and `0.5` for interactive teaching/chat; calculator results skip `<think>` for sub-second exact answers.
 
 ### Salivo + Kiln Verification (`cieri/sandbox.py`, `cieri/stdlib_rag.py`)
 - **Live Salivo Stdlib RAG**: indexes public exports from `C:\salivo\std\*.sal` (49 modules) and injects exact `><salivo.std.*::{...};` imports & signatures on demand.
@@ -79,7 +82,9 @@ python cieri\engine_server.py
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `CIERI_MODEL_PATH` | `cieri_salivo_model/7b/Qwen2.5-Coder-7B-Instruct-IQ4_XS.gguf` | Override base GGUF path |
-| `CIERI_LORA_PATH` | `cieri_salivo_model/7b/cieri-salivo-7b-lora.gguf` | Override live GGUF LoRA path |
+| `CIERI_LORA_PATH` | `cieri_salivo_model/7b/cieri-salivo-7b-lora-v2.gguf` | Override live GGUF LoRA path (`none` disables LoRA) |
+| `CIERI_LORA_SCALE` | `0.4` | Live LoRA adapter scaling factor on 7B (`1.0` for 1.5B) |
+| `CIERI_CTX` | `32768` | Context window size in tokens |
 | `CIERI_PERMISSION_LEVEL` | `safe` | Git/shell gate (`readonly`, `safe`, `full`) |
 | `CIERI_CONSISTENCY` | `1` | Self-consistency majority vote (`3` recommended on math/logic) |
 | `CIERI_BEST_OF_N` | `1` | Best-of-N Kiln compiler fallback for code |

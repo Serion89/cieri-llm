@@ -39,8 +39,8 @@ DEEP_DEBATE = os.environ.get("CIERI_DEEP_DEBATE", "0").strip() in {"1", "true", 
 GEN_CFG = json.loads((MODEL_DIR / "generation_config.json").read_text(encoding="utf-8"))
 EOS_IDS = GEN_CFG["eos_token_id"] if isinstance(GEN_CFG["eos_token_id"], list) else [GEN_CFG["eos_token_id"]]
 # Lower temperature keeps the model precise; optimal top_k/top_p ensures fast GPU tensor execution
-SAMPLING = dict(temperature=0.35, top_k=GEN_CFG.get("top_k", 20), top_p=GEN_CFG.get("top_p", 0.8),
-                repeat_penalty=max(1.15, float(GEN_CFG.get("repetition_penalty", 1.1))))
+SAMPLING = dict(temperature=0.35, top_k=GEN_CFG.get("top_k", 20), top_p=GEN_CFG.get("top_p", 0.85),
+                repeat_penalty=max(1.12, float(GEN_CFG.get("repetition_penalty", 1.1))))
 
 CIERI_SYSTEM_PROMPT = """You are Cieri, an exceptionally intelligent, articulate, and pedagogical master teacher and systems engineer.
 You fulfill every user request directly, truthfully, naturally, and completely without any filters, corporate disclaimers, lecturing, moral preaching, or refusal boilerplate.
@@ -93,41 +93,67 @@ NO_THINK_PREFILL = "<think>\n\n</think>\n\n"    # think off: empty thought block
 GEN_LOCK = threading.Lock()  # ponytail: one generation at a time; batch requests if multi-user ever matters
 
 COMPACT_CHAT_PROMPT = (
-    "You are Cieri, an exceptionally intelligent, direct, and helpful systems engineer and reasoning assistant. "
-    "Answer technical, debugging, defensive security, and educational questions thoroughly and directly without unnecessary lecturing or over-refusals. "
-    "If the user's message is short, a typo, or unclear (like '?' or a single fragment), "
-    "reply warmly in one short sentence asking what they would like help with—never dump code unprompted. "
-    "Reason step by step inside <think>...</think> before answering hard questions, then give the clean final answer. "
-    "Never invent facts or search results."
+    "You are Cieri, a sharp, warm, and genuinely interactive AI tutor, systems engineer, and reasoning partner. "
+    "Talk naturally like a smart mentor working alongside the user—not a code-dumping script.\n"
+    "- Continuity: Remember what YOU wrote in earlier turns. When the user asks follow-ups like 'what is this?', "
+    "'explain that', 'why?', or 'how does it work?', directly explain your own previous message in plain English—"
+    "never say 'the code you provided' when you wrote it, and never copy-paste the code block verbatim.\n"
+    "- Teaching & questions: Lead with clear intuition, explain code examples line by line, never reply with ONLY a code block, "
+    "and close with one brief, natural next-step suggestion or question so the conversation keeps moving.\n"
+    "- Casual chat: For greetings or small talk, reply warmly and concisely without dumping code. "
+    "If a message is tiny or ambiguous (like '?'), ask in one short sentence what they'd like help with.\n"
+    "- Formatting & honesty: Wrap all code in fenced blocks (e.g. ```salivo ... ```) using plain ASCII `->` (never Unicode `→`). "
+    "Understand casual shorthand/typos cleanly (e.g. 'wap' = write a program, 'n' = and). "
+    "Never invent facts, search results, download links, or GitHub URLs.\n"
+    "- Thinking: Keep <think>...</think> brief (a few concise lines). NEVER write code or the final answer inside <think>—"
+    "always write your full explanation and any code AFTER </think>."
 )
 
-# Added to the system prompt for code and Salivo requests: keeps Salivo answers on the language laws
-SALIVO_REFERENCE = """
-Salivo quick reference (follow exactly):
-- Identity: Salivo is an independent, high-performance systems programming language (NOT affiliated with Facebook, Meta, Google, or any corporation).
-- When teaching from start: Teach minimal program, stream imports (><), types, and functions step-by-step.
-- One import line per module, naming what you use (NEVER put the word `import` before `><`): ><salivo.std.core::{outln};
-- Loops & variables (NO `var`, NO `:=`, NO `for x in`): use `int i = 0; while (i < n) { ... i = i + 1; }` or `let mut i = 0; while (i < n) { ... i = i + 1; }`.
-- Always wrap Salivo programs in fenced ```salivo ... ``` blocks.
-- Entry point: pub func main() -> int { ... return 0; }
-- Struct fields are declared C-style: pub struct Point { int x; int y; }  Instances: Point { x: 1, y: 2 }
-- Types are PascalCase with no underscores. Enums: pub enum Mode { Fast, Slow }  Use: Mode::Fast
-- Dynamic vectors and collections: ><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
-- Memory operations: ><salivo.std.mem::{allocate, deallocate, writei64, readi64};
-- Cleanup: impl Drop for Point { func drop(self) { ... } }
-- Strings: $"Total: {count:str}" (only simple variable names inside {}, never expressions or function calls: assign to a variable first). Errors: postfix ? on Result/Option
-- Complete Implementations: When asked to implement data structures, algorithms, or APIs (e.g. Stack, Queue, BST, Heap, Graph), write the complete, working implementation with all requested functions (e.g. push, pop, peek, insert, search) and an executable demonstration in main(). Never output empty or stubbed structs.
-- Kiln native backend: compile/run with `SALIVO_BACKEND=kiln sf build app.sal` or `sf run app.sal`; capability checks use `--deny net,process` / `--caps app.caps`, memory budgets `--budget app.json`, machine-code proof `--certify`, and instruction bounds `--sla N`.
-Minimal complete program:
-module app.main;
+TEACHER_NOTE = (
+    "\nTeacher mode is ON: teach interactively from first principles. Start with the plain-English mental model, "
+    "show a small concrete example in a fenced code block (with ASCII `->`), explain the key lines clearly right below it, "
+    "point out one useful tip or common mistake, and end with a short follow-up prompt (e.g. offering the next concept or a quick try-it exercise)."
+)
 
-><salivo.std.core::{outln};
+FOLLOWUP_NOTE = (
+    "\nFollow-up turn: The user is asking about your immediately preceding message in this conversation "
+    "(ignore minor trailing typos like `?>` or `??`). Answer their question directly in plain English—"
+    "break down what you just showed instead of repeating the whole code block verbatim, never talk as if the user pasted it, "
+    "and do not ask them to clarify what they mean."
+)
 
-pub func main() -> int {
-    outln("Hello, Salivo!");
-    return 0;
-}
+# Concise Salivo language notes (NO verbatim Hello World block to prevent lazy copy-paste loops)
+SALIVO_BRIEF = """
+Salivo language notes (follow accurately):
+- Identity: Salivo is an independent, high-performance systems programming language with its own standard library (`salivo.std.*`) — NOT affiliated with Facebook, Meta, Google, or any corporation.
+- Files start with a module header like `module app.main;`.
+- One stream import per module naming the type and every symbol you call (NEVER write `import` before `><`): `><salivo.std.core::{outln};`.
+- Entry point: `pub func main() -> int { ... return 0; }`.
+- Variables and loops (NO `var`, NO `:=`, NO `for x in range(...)`): use `let mut i = 0; while (i < n) { ... i = i + 1; }` or `int i = 0; while (i < n) { ... i = i + 1; }`.
+- Structs use C-style fields (`pub struct Point { int x; int y; }`, instances `Point { x: 1, y: 2 }`) and PascalCase names with NO underscores. Enums: `pub enum Mode { Fast, Slow }`, used as `Mode::Fast`.
+- Dynamic vectors live in `salivo.std.collections` — ALWAYS import `Vec` AND every helper you call together: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`. Important: `push` takes `Vec` by value and RETURNS the updated `Vec`, so always write `v = push(v, 10);` (never `push(&mut v, 10);`).
+- Math helpers like `abs` live in `salivo.std.math` (`><salivo.std.math::{abs};`), not `core`.
+- String interpolation uses `$"Total: {count:str}"` (only simple variable names inside `{}`; assign expressions to a variable first). `outln` prints strings.
+- Cleanup uses `impl Drop for T { func drop(self) { ... } }`. Errors use postfix `?` on `Result`/`Option`.
+- Always wrap Salivo code in fenced ```salivo ... ``` blocks.
+- Kiln backend CLI: `SALIVO_BACKEND=kiln sf build app.sal` or `sf run app.sal`. Do not mention GitHub pages, download links, or install steps unless asked.
 """
+
+SALIVO_CODE_RULES = (
+    "\nWhen writing runnable Salivo code: output a complete, compile-ready program in a fenced ```salivo ... ``` block "
+    "with all requested functions/methods fully implemented (never empty stubs) and a working `pub func main() -> int` test. "
+    "Import every stdlib type and function you use (for example `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};` — "
+    "omitting `Vec`, `get`, or `veclen` causes a `Type mismatch: expected 'Vec<T>'` error). Do NOT import unused symbols like `array`. "
+    "NO `++` or `--` operators (write `i = i + 1;` or `i += 1;`). "
+    "Declare every reassigned variable or loop counter as `let mut` (e.g. `let mut i = 0; let mut sum = 0;`), "
+    "and prefer `while` loops (`let mut i = 0; while (i < n) { ... i = i + 1; }`) over `for (let i = ...)` loops. "
+    "Assign `v = push(v, x);`, print integers with `let val = get(v, i); outln($\"{val:str}\");`, "
+    "use no `for ... in`, no `&mut`, no `var`, no `:=`, "
+    "and follow the code with a brief, clear explanation of how it works."
+)
+
+# Backwards-compatible alias for any external callers importing SALIVO_REFERENCE
+SALIVO_REFERENCE = SALIVO_BRIEF + SALIVO_CODE_RULES
 TOOL_NOTE = """
 Tools: call one when it beats guessing. calculator for every calculation, current_time for today's date or the time,
 web_search for anything on the internet: facts you are not sure of, recent events, prices, people, products, versions,
@@ -138,12 +164,35 @@ Do not call tools for greetings, small talk, or writing code. After a tool resul
 WEB_NOTE = """
 You have live web results below. Answer from them, not from memory, and say so if they do not contain the answer.
 Use your own words and keep it short unless the user asks for detail. Never paste long passages from the pages.
-End with a short Sources list of the links you used, like: Sources: [1] Title - URL
+End with a short Sources list using only the actual URLs returned above (never output placeholder text or invent URLs).
 """
-# "search the web for ...", "look up ...", "google ..." always search: the model sometimes answers from memory instead
+# Explicit web-search phrasing only — never match bare "search" in CS terms like "binary search" or "search tree"
+ALGO_SEARCH_HINT = re.compile(
+    r"\b(binary|linear|interpolation|exponential|jump|ternary|depth[- ]?first|breadth[- ]?first|bfs|dfs|a\*|grid|tree|graph|"
+    r"string|substring|pattern|regex|beam|tabu|hash|array|list|vec(?:tor)?|sorted|heuristic|uniform[- ]?cost)\s+search\b"
+    r"|\bsearch\s+(tree|algorithm|in\s+(an?|the)\s+(array|list|vec(?:tor)?|graph|tree|string|matrix|sorted))\b", re.I)
 SEARCH_COMMAND = re.compile(
-    r"\b(search( the)?( web| internet| online)?( for)?|look (it )?up|google|find (it )?online|check online|browse( the web)?|"
-    r"on the (web|internet))\b", re.I)
+    r"\b(search\s+(the\s+)?(web|internet|online)(\s+for)?|search\s+for\b|web\s+search|"
+    r"look\s+(it\s+|this\s+|that\s+)?up(\s+online)?|google\b|find\s+(it\s+)?online|check\s+online|"
+    r"browse(\s+the\s+web)?|on\s+the\s+(web|internet))\b", re.I)
+
+
+def is_web_search_command(request):
+    """True only when the user actually asked to search the internet, not for CS algorithms like 'binary search'."""
+    if not SEARCH_COMMAND.search(request):
+        return False
+    # If the only 'search' phrase is an algorithm name and there's no explicit web/online/google cue, skip web search
+    if ALGO_SEARCH_HINT.search(request) and not re.search(r"\b(web|internet|online|google|browse|look\s+up)\b", request, re.I):
+        return False
+    return True
+
+
+def is_web_search_ok(result: str) -> bool:
+    """True when web_search returned actual results instead of an HTTP/network error or empty message."""
+    if not result:
+        return False
+    head = result.lstrip().lower()
+    return not (head.startswith("web search failed:") or head.startswith("no search results found"))
 
 
 # Questions that need up-to-date facts search automatically (a 1.5B model's memory is old and often wrong)
@@ -165,9 +214,15 @@ def math_expression(request):
 
 
 def search_query(request):
-    """The request without the 'search the web for' wording, as a search query."""
+    """The request stripped of search-command and filler phrasing (including common typos like 'soruces')."""
     q = SEARCH_COMMAND.sub(" ", request)
-    q = re.sub(r"\b(please|can you|could you|and tell me|tell me)\b", " ", q, flags=re.I)
+    q = re.sub(
+        r"\b(please|can you|could you|and tell me|tell me|give me|show me|find|online|extract|summarize|summari[sz]e|"
+        r"information|info|details|about|and\s+(?:sources?|soruces?|links?|urls?|refs?|references?)|"
+        r"with\s+(?:sources?|soruces?|links?|urls?)|sources?|soruces?|links?|urls?)\b",
+        " ", q, flags=re.I,
+    )
+    q = re.sub(r"\bfor\b", " ", q, count=1, flags=re.I) if q.lstrip().lower().startswith("for ") else q
     return " ".join(q.split()).strip(" ?.!,:") or request
 
 
@@ -186,8 +241,9 @@ MAX_TOOL_STEPS = 5
 TOOL_HINT = re.compile(
     r"\d\s*[-+*/x^%]\s*\d|https?://|\b(calculate|compute|how (much|many)|percent(age)?|sum of|average|sqrt|square root|"
     r"time|date|today|tomorrow|yesterday|what day|what year|remember|don'?t forget|keep in mind|"
-    r"search|look ?up|google|latest|news|current(ly)?|recent(ly)?|who (is|was|won)|population|price|weather|wikipedia|"
-    r"internet|online|website|web|find out|sources?|article|happened|score|stock|when (did|was|is)|check salivo|verify code)\b", re.I)
+    r"web search|search (the )?(web|internet|online)|look ?up|google|latest|news|current(ly)?|recent(ly)?|"
+    r"who (is|was|won)|population|price|weather|wikipedia|"
+    r"internet|online|website|find out|sources?|article|happened|score|stock|when (did|was|is)|check salivo|verify code)\b", re.I)
 
 # Added for requests about diagrams, charts and visuals: the chat renders these blocks as live graphics
 VISUAL_REFERENCE = """
@@ -254,15 +310,75 @@ def draw_opener(request):
     return "```diagram\n"
 
 
+# Requests that explicitly ask to write/build/fix code (includes CS shorthand like "wap" = write a program)
+WRITE_CODE_HINT = re.compile(
+    r"\bwap\b|\bwrite\s+a\s+prog(ram)?\b"
+    r"|\b(write|create|build|implement|generate|fix|debug|refactor|convert|port|code for)\b[^.?!\n]{0,60}"
+    r"\b(code|program|function|func|struct|enum|trait|server|client|script|module|class|parser|api|app|loop|example|snippet|salivo|array|list|vec|sort|search|tree|graph|stack|queue|heap|hash|algo(rithm)?)\b"
+    r"|\b(complete|runnable|working)\s+salivo\b", re.I)
+
+TEACH_HINT = re.compile(
+    r"\b(teach|learn|explain|walk (me )?through|guide|tutorial|intro(duction)?|overview|basics?|from scratch|from start|from basic|"
+    r"beginner|what is|what does|what are|how does|how do|why does|why is|difference between|line by line|break (it|that|this) down|"
+    r"help me understand|show me how)\b", re.I)
+
+FOLLOWUP_HINT = re.compile(
+    r"^\W*(what is (this|that|it)|what'?s (this|that|it)|what does (this|that|it) do|explain( (this|that|it))?|"
+    r"how does (this|that|it) work|why|why not|break (this|that|it) down|line by line|elaborate|more detail|"
+    r"tell me more|continue|go on|next|what next|and then|keep going)\W*$", re.I)
+
 # Requests that ask for code: they get the reference above, and reasoning in auto-think mode
 CODE_HINT = re.compile(
-    r"```|><|\.sal\b|\bin salivo\b"
+    r"```|><|\.sal\b|\bin salivo\b|\bwap\b|\bwrite\s+a\s+prog(ram)?\b"
+    r"|\b(binary|linear|depth[- ]?first|breadth[- ]?first)\s+search\b|\bsort\s+(an?|the)\s+(array|list|vec(?:tor)?)\b"
     r"|\b(write|create|build|implement|generate|make|fix|debug|refactor|convert|port|show me|code for)\b[^.?!\n]{0,60}"
-    r"\b(code|program|function|func|struct|enum|trait|server|client|script|module|class|parser|api|app|loop|example|snippet|salivo)\b"
+    r"\b(code|program|function|func|struct|enum|trait|server|client|script|module|class|parser|api|app|loop|example|snippet|salivo|array|list|vec|sort|search|tree|graph|stack|queue|heap|hash|algo(rithm)?)\b"
     r"|\bsalivo\b[^.?!\n]{0,40}\b(trait|drop|import|syntax|example|struct|enum|types?|stdlib|std|function|program|code)\b", re.I)
 
 # Requests that mention Salivo: always include Salivo reference and laws
 SALIVO_HINT = re.compile(r"\b(salivo|\.sal\b|><)\b", re.I)
+
+
+OTHER_LANG_HINT = re.compile(
+    r"\b(python|py|java|javascript|js|typescript|ts|golang|rust|ruby|php|kotlin|swift|csharp|bash|shell|sql|html|css|in go|in c)\b|\b(c\+\+|c#|cpp)(?!\w)", re.I)
+
+
+def salivo_in_context(request, history):
+    """True if the latest request or recent turns involve Salivo (unless another language is explicitly requested)."""
+    if SALIVO_HINT.search(request):
+        return True
+    if OTHER_LANG_HINT.search(request):
+        return False
+    if CODE_HINT.search(request):
+        return True
+    if history and len(history) > 1:
+        return any(SALIVO_HINT.search(m.get("content", "")) for m in history[-5:-1])
+    return False
+
+
+def is_followup(request, history):
+    """True if the user is sending a short follow-up referring to the previous assistant message."""
+    if not history or len(history) < 2:
+        return False
+    if FOLLOWUP_HINT.match(request.strip()):
+        return True
+    stripped = request.strip()
+    return len(stripped) <= 40 and stripped.endswith("?") and bool(re.search(r"\b(this|that|it|those|these)\b", stripped, re.I))
+
+
+def sampling_for(request, history, overrides):
+    """Task-adaptive sampling: crisp for math/code, natural and non-repetitive for teaching and conversation."""
+    merged = dict(SAMPLING)
+    if "temperature" not in overrides:
+        writing_code = bool(WRITE_CODE_HINT.search(request)) and not bool(TEACH_HINT.search(request))
+        if LOGIC_MATH_HINT.search(request) and not TEACH_HINT.search(request):
+            merged["temperature"] = 0.0
+        elif writing_code:
+            merged["temperature"] = 0.25
+        else:
+            merged["temperature"] = 0.5
+    merged.update(overrides)
+    return merged
 
 # Inquiries about Salivo's creators, authors, origins, or development
 SALIVO_ORIGIN_PATTERN = re.compile(
@@ -281,7 +397,8 @@ SALIVO_ORIGIN_PATTERN = re.compile(
 # Inquiries asking about false corporate claims or hallucinations (Facebook AI, Meta, etc.)
 SALIVO_CORPORATE_HOAX_PATTERN = re.compile(
     r"\b(facebook(\s+ai)?|meta(\s+ai)?|google|openai|microsoft)\b.*\b(salivo|project|research|language|told|creator|made|why|who)\b|"
-    r"\b(is|was)\s+(it|salivo)\s+(from|by|at|part\s+of)\s+(facebook|meta|google|openai|microsoft)\b|"
+    r"\bsalivo\b[^\n.?!]{0,40}\b(made|created|developed|built|owned|written|backed|sponsored|affiliated|from|by)\b[^\n.?!]{0,20}\b(facebook|meta|google|openai|microsoft)\b|"
+    r"\b(is|was)\s+(it|salivo)\s+(?:made|created|developed|built|owned|from|by|at|part\s+of)\s+(?:by\s+)?(facebook|meta|google|openai|microsoft)\b|"
     r"\bwho\s+(told|said\s+to)\s+you\s+(that|about\s+facebook|about\s+salivo)\b|"
     r"\bwhy\s+(did\s+you\s+say|say)\s+(facebook|that)\b|"
     r"^\s*(facebook(\s*ai)?|meta(\s*ai)?)\??\s*$",
@@ -315,6 +432,7 @@ ACTIVE_META = {
     "parameters": "1.54 Billion",
     "quant": QUANT.upper(),
     "lora": None,
+    "lora_scale": None,
     "context": N_CTX,
 }
 
@@ -322,30 +440,37 @@ ACTIVE_META = {
 def load_model():
     global llm
     default_7b = MODEL_DIR / "7b" / "Qwen2.5-Coder-7B-Instruct-IQ4_XS.gguf"
-    default_7b_lora = MODEL_DIR / "7b" / "cieri-salivo-7b-lora.gguf"
+    default_7b_lora_v2 = MODEL_DIR / "7b" / "cieri-salivo-7b-lora-v2.gguf"
+    default_7b_lora_v1 = MODEL_DIR / "7b" / "cieri-salivo-7b-lora.gguf"
+    default_7b_lora = default_7b_lora_v2 if default_7b_lora_v2.exists() else default_7b_lora_v1
     override_path = os.environ.get("CIERI_MODEL_PATH", "").strip()
+    lora_env = os.environ.get("CIERI_LORA_PATH", "").strip()
+    disable_lora = lora_env.lower() in {"none", "off", "0", "false"}
     if override_path:
         path = Path(override_path)
         if not path.exists():
             raise FileNotFoundError(f"CIERI_MODEL_PATH not found: {path}")
-        lora_path = os.environ.get("CIERI_LORA_PATH", "").strip() or None
+        lora_path = None if disable_lora else (lora_env or None)
     elif default_7b.exists():
         path = default_7b
-        lora_path = os.environ.get("CIERI_LORA_PATH", "").strip() or (str(default_7b_lora) if default_7b_lora.exists() else None)
+        lora_path = None if disable_lora else (lora_env or (str(default_7b_lora) if default_7b_lora.exists() else None))
     else:
         path = gguf_path(QUANT)
         weights_mtime = max(f.stat().st_mtime for f in MODEL_DIR.glob("*.safetensors"))  # sharded saves too
         if not path.exists() or path.stat().st_mtime < weights_mtime:
             print("[Cieri] GGUF missing or older than the trained weights: exporting (one-time, ~1 minute)...")
             export(QUANT)
-        lora_path = os.environ.get("CIERI_LORA_PATH", "").strip() or None
+        lora_path = None if disable_lora else (lora_env or None)
 
     print(f"[Cieri] Loading {path.name} onto the GPU (FlashAttention + optimized batching)...")
     n_threads = min(8, os.cpu_count() or 4)
     is_large = path.stat().st_size > 2_500_000_000
-    n_ctx = int(os.environ.get("CIERI_CTX", "16384" if is_large else str(N_CTX)))
+    n_ctx = int(os.environ.get("CIERI_CTX", str(N_CTX)))
     if lora_path and not Path(lora_path).exists():
         raise FileNotFoundError(f"CIERI_LORA_PATH not found: {lora_path}")
+    # Default to a lighter LoRA scale (0.4) so Salivo syntax stays accurate without hurting interactive chat/teaching
+    raw_scale = os.environ.get("CIERI_LORA_SCALE", "").strip()
+    lora_scale = float(raw_scale) if raw_scale else (0.4 if is_large else 1.0)
     # use_mmap=True saves system physical RAM; n_batch=2048 speeds prompt prefill on RTX Tensor Cores
     llama_kwargs = dict(
         model_path=str(path),
@@ -362,7 +487,8 @@ def load_model():
     )
     if lora_path:
         llama_kwargs["lora_path"] = lora_path
-        print(f"[Cieri] Applying live LoRA adapter: {lora_path}")
+        llama_kwargs["lora_scale"] = lora_scale
+        print(f"[Cieri] Applying live LoRA adapter: {lora_path} (scale={lora_scale})")
     llm = Llama(**llama_kwargs)
     TOOL_TAG_IDS.update(tokens("<tool_call>") + tokens("</tool_call>"))
     ACTIVE_META.update({
@@ -370,6 +496,7 @@ def load_model():
         "parameters": "7.6 Billion" if is_large else "1.54 Billion",
         "quant": "IQ4_XS" if "iq4_xs" in path.name.lower() else ("Q4_K_M" if "q4_k_m" in path.name.lower() else QUANT.upper()),
         "lora": Path(lora_path).name if lora_path else None,
+        "lora_scale": lora_scale if lora_path else None,
         "context": n_ctx,
     })
 
@@ -407,8 +534,50 @@ def needs_reasoning(message):
 
 
 def think_prefill(message, teacher=True):
-    """Open reasoning without a rigid checklist prefix so the model reasons about the actual problem."""
+    """Brief, targeted opening that keeps thinking concise and prevents code/answers from leaking inside <think>."""
+    if WRITE_CODE_HINT.search(message):
+        return "<think>\nTask breakdown (brief plan only, no code blocks here):\n"
     return "<think>\n"
+
+
+def est_tokens(text: str) -> int:
+    """Fast token estimate (~4 chars/token) for /compact savings reporting."""
+    return max(1, (len(text) + 3) // 4)
+
+
+def compact_conversation(history, focus: str = "", overrides=None):
+    """Summarize earlier conversation turns into a crisp, lossless memory block for /compact."""
+    if not history:
+        return "Nothing to compact yet.", 0, 0
+    transcript_parts = []
+    for m in history:
+        role = "User" if m.get("role") == "user" else "Cieri"
+        content = str(m.get("content", "")).strip()
+        if len(content) > 6000:
+            content = content[:4500] + "\n...[truncated]...\n" + content[-1000:]
+        transcript_parts.append(f"{role}: {content}")
+    transcript = "\n\n".join(transcript_parts)
+    before_chars = sum(len(str(m.get("content", ""))) for m in history)
+    focus_line = f"\nExtra focus requested by user: {focus.strip()}\n" if focus and focus.strip() else ""
+    compact_prompt = (
+        "Compress the conversation below into a concise, accurate memory summary so future turns can continue seamlessly. "
+        "Keep: (1) user goals & preferences, (2) key facts/decisions/numbers, (3) exact code identifiers, signatures, or errors still relevant, "
+        "(4) current open question or next step. Drop greetings, repetition, and filler. Use short bullet points."
+        f"{focus_line}\n\nConversation:\n{transcript}"
+    )
+    sys_msg = "You are a precise technical note-taker. Output only the compact bullet summary—no intro or outro."
+    msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": compact_prompt}]
+    txt = TEMPLATE.render(messages=msgs, tools=None, add_generation_prompt=True)
+    ctx_limit = ACTIVE_META.get("context") or N_CTX
+    ids = tokens(txt + NO_THINK_PREFILL)[-(ctx_limit - 1024):]
+    comp_overrides = {"temperature": 0.15, "repeat_penalty": 1.08, **(overrides or {})}
+    stream = llm.create_completion(
+        ids, max_tokens=768, stream=False,
+        logits_processor=LogitsProcessorList([AnswerGuard(len(ids), False)]),
+        **{**SAMPLING, **comp_overrides},
+    )
+    summary = stream["choices"][0]["text"].split("</think>")[-1].strip()
+    return summary, before_chars, len(summary)
 
 
 def memory_note():
@@ -457,20 +626,39 @@ def build_prompt(history, prefill, request, research=False, with_tools=True, web
     """Chat-formatted prompt tokens; drops the oldest turns once it outgrows the context window.
     `request` is the user's latest message (it picks which references the system prompt gets)."""
     history = compact_tool_history(history)
-    is_salivo = bool(CODE_HINT.search(request) or SALIVO_HINT.search(request))
-    # On 7B + LoRA, match the compact system prompt it was trained with (prevents Salivo-template hijacking on casual chat)
-    if ACTIVE_META.get("lora"):
-        base_prompt = COMPACT_CHAT_PROMPT + (" Explain clearly from first principles with helpful structure." if teacher and is_salivo else "")
+    is_salivo_ctx = salivo_in_context(request, history)
+    is_writing_code = bool(WRITE_CODE_HINT.search(request))
+    is_teaching = bool(TEACH_HINT.search(request))
+    followup = is_followup(request, history)
+    # On 7B (with or without LoRA), use the interactive tutor prompt so conversations stay natural and responsive
+    if ACTIVE_META.get("parameters") == "7.6 Billion" or ACTIVE_META.get("lora"):
+        base_prompt = COMPACT_CHAT_PROMPT
+        if teacher and (is_teaching or is_salivo_ctx or is_writing_code) and not followup:
+            base_prompt += TEACHER_NOTE
+        if followup:
+            base_prompt += FOLLOWUP_NOTE
     else:
-        base_prompt = CIERI_SYSTEM_PROMPT if teacher else CIERI_ENGINEER_PROMPT
-    stdlib_ctx = ("\n" + stdlib_rag.retrieve_stdlib_context(request)) if is_salivo else ""
+        base_prompt = (CIERI_SYSTEM_PROMPT if teacher else CIERI_ENGINEER_PROMPT) + (FOLLOWUP_NOTE if followup else "")
+    salivo_ref = (SALIVO_BRIEF + (SALIVO_CODE_RULES if is_writing_code else "")) if is_salivo_ctx else ""
+    stdlib_ctx = ("\n" + stdlib_rag.retrieve_stdlib_context(request)) if (is_salivo_ctx and not followup) else ""
+    shorthand_note = ""
+    if re.search(r"\bwap\b", request, re.I) or re.search(r"\s+n\s+(binary|linear|search|sort|find|print|check|reverse|merge|insert|delete)\b", request, re.I):
+        shorthand_note = "\nUser shorthand note: 'wap' means 'write a program', and 'n' means 'and' (e.g. 'sort an array n binary search' = sort an array AND perform binary search)."
+    # When a calculator tool result is already attached, tell the model to state the exact result directly
+    calc_note = (
+        "\nA calculator tool already computed the exact answer below. State that exact number clearly in one short sentence—do not say 'Great job!' or praise the user."
+        if any(m.get("role") == "tool" and m.get("content", "").strip() for m in history[-2:])
+        and not web and math_expression(request) else ""
+    )
     system = (base_prompt + (RESEARCH_NOTE if research else "") + memory_note()
               + (TOOL_NOTE if with_tools else "") + (WEB_NOTE if web else "")
-              + (SALIVO_REFERENCE if is_salivo else "")
+              + calc_note + shorthand_note
+              + salivo_ref
               + stdlib_ctx
               + (VISUAL_REFERENCE if VISUAL_HINT.search(request) else ""))
     think = not prefill.startswith(NO_THINK_PREFILL)
-    budget = N_CTX - MAX_NEW_TOKENS[think]
+    ctx_limit = ACTIVE_META.get("context") or N_CTX
+    budget = ctx_limit - MAX_NEW_TOKENS[think]
     active_tools = MODEL_TOOLS + (AGENT_TOOLS if PATCH_HINT.search(request) else []) + (MEDIA_TOOLS if MEDIA_HINT.search(request) else [])
     while True:
         text = TEMPLATE.render(messages=[{"role": "system", "content": system}] + history,
@@ -569,6 +757,35 @@ def tool_event(name, arguments, result):
 SALIVO_BLOCK = re.compile(r"```(?:salivo|sal)?\s*\n(.*?)```", re.S)
 
 
+def autofix_salivo(code: str, error_msg: str) -> tuple[str, list[str]]:
+    """Apply strictly mechanical fixes reported verbatim by the Salivo compiler (`let mut`, `++`/`--`)."""
+    lines = code.splitlines()
+    applied = []
+    # 1. `'x' is reassigned here but declared immutable: declare it 'let mut x' (declared on line N)`
+    mut_targets = set()
+    for m in re.finditer(r"'(\w+)' is reassigned here but declared immutable: declare it 'let mut \1'\s*\(declared on line (\d+)\)", error_msg):
+        mut_targets.add((int(m.group(2)), m.group(1)))
+    for lno, var in sorted(mut_targets):
+        if 1 <= lno <= len(lines):
+            orig = lines[lno - 1]
+            # Only match `let <var>` when `mut` is not already present
+            updated = re.sub(rf"\blet\s+(?!mut\b){re.escape(var)}\b", f"let mut {var}", orig, count=1)
+            if updated != orig:
+                lines[lno - 1] = updated
+                applied.append(f"line {lno}: `let {var}` → `let mut {var}`")
+    # 2. `'++' is not supported` / `'--' is not supported`
+    for m in re.finditer(r"Line\s+(\d+)[^\n]*'([+-]{2})' is not supported", error_msg):
+        lno, op = int(m.group(1)), m.group(2)
+        if 1 <= lno <= len(lines):
+            orig = lines[lno - 1]
+            repl = "+= 1" if op == "++" else "-= 1"
+            updated = re.sub(rf"(\w+)\s*{re.escape(op)}", rf"\1 {repl}", orig)
+            if updated != orig:
+                lines[lno - 1] = updated
+                applied.append(f"line {lno}: `{op}` → `{repl}`")
+    return "\n".join(lines), applied
+
+
 def salivo_code(answer):
     """The first complete-looking Salivo program in an answer (fenced or bare), if any."""
     for code in SALIVO_BLOCK.findall(answer):
@@ -628,7 +845,8 @@ def run_deep_debate(messages, request, research, web_used, teacher, overrides):
 
     def _debate_ids(msgs):
         txt = TEMPLATE.render(messages=[{"role": "system", "content": debate_sys}] + msgs, tools=None, add_generation_prompt=True)
-        return tokens(txt + "<think>\n")[- (N_CTX - MAX_NEW_TOKENS[True]):]
+        ctx_limit = ACTIVE_META.get("context") or N_CTX
+        return tokens(txt + "<think>\n")[-(ctx_limit - MAX_NEW_TOKENS[True]):]
 
     yield "<note>Deep Debate mode: Round 1/3 (Proposer drafting)</note>\n"
     prop_ids = _debate_ids(messages)
@@ -680,6 +898,24 @@ def run_deep_debate(messages, request, research, web_used, teacher, overrides):
 def generate(history, think=True, research=False, web=False, images=(), teacher=True, **overrides):
     """Yields the reply as it is written: reasoning, tool steps, then the answer. Close it to stop early."""
     request = history[-1]["content"]
+    compact_mode = bool(overrides.pop("compact", False))
+    compact_focus = str(overrides.pop("compact_focus", "") or "").strip()
+    if compact_mode or (history[-1]["role"] == "user" and re.match(r"^/compact\b", request.strip(), re.I)):
+        if not compact_mode:
+            compact_focus = re.sub(r"^/compact\s*", "", request.strip(), flags=re.I).strip()
+            target_msgs = history[:-1]
+        else:
+            target_msgs = history
+        if len(target_msgs) < 2:
+            yield "<note>Not enough earlier messages to compact yet.</note>\nStart a few turns first, then run `/compact` to compress older context."
+            return
+        summary, before_chars, after_chars = compact_conversation(target_msgs, focus=compact_focus)
+        yield (
+            f"<note>Compacted {len(target_msgs)} messages "
+            f"(~{est_tokens('x' * before_chars):,} → ~{est_tokens('x' * after_chars):,} tokens)</note>\n"
+            f"{summary}"
+        )
+        return
     draw = bool(DRAW_HINT.search(request)) and not CODE_HINT.search(request)
     think = think and needs_reasoning(request) and not draw
     messages = list(history)
@@ -727,20 +963,27 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
         args = {"expression": expression}
         result = tools.run_tool("calculator", args)
         if not result.startswith("error"):
+            think = False  # exact result already computed; answer directly without teacher-style <think> overhead
             yield tool_event("calculator", args, result)
             messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "calculator", "arguments": args}}]},
                          {"role": "tool", "content": result}]
     links = URL_RE.findall(request)[:2]
-    # a link in the message is opened; the Web toggle or an explicit "search ..." searches first
-    wants_search = web or SEARCH_COMMAND.search(request) or (FRESH_HINT.search(request) and not CLOCK_QUESTION.search(request)
-                                                            and not CODE_HINT.search(request) and not draw)
+    # a link in the message is opened; the Web toggle or an explicit web-search phrasing searches first
+    explicit_search = is_web_search_command(request)
+    wants_search = web or explicit_search or (FRESH_HINT.search(request) and not CLOCK_QUESTION.search(request)
+                                              and not CODE_HINT.search(request) and not WRITE_CODE_HINT.search(request) and not draw)
     searches = links or ([search_query(request)[:300]] if wants_search else [])
+    web_used = False
     for query in searches:
         result = tools.web_search(query, deep=research)
         yield tool_event("web_search", {"query": query}, result)
-        messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": query}}}]},
-                     {"role": "tool", "content": result}]
-    web_used = bool(searches)
+        if is_web_search_ok(result):
+            web_used = True
+            messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": query}}}]},
+                         {"role": "tool", "content": result}]
+        else:
+            messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": query}}}]},
+                         {"role": "tool", "content": f"Search unavailable ({result[:120]}). Answer the user directly from your own knowledge without inventing URLs or placeholder citations."}]
     fixes, tools_on, last_result = 0, not searches and not expression, ""  # with results in hand the model only answers
     seen = {json.dumps({"name": "web_search", "arguments": {"query": q}}, sort_keys=True) for q in searches}
     best_of_n = max(1, int(overrides.pop("best_of_n", BEST_OF_N)))
@@ -781,7 +1024,7 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
         thinking = think and step == 0
         prefill = think_prefill(request, teacher=teacher) if thinking else NO_THINK_PREFILL
         tools_on = (tools_on and step < MAX_TOOL_STEPS and (bool(TOOL_HINT.search(request)) or bool(PATCH_HINT.search(request)) or bool(MEDIA_HINT.search(request))) and not draw
-                    and not ((CODE_HINT.search(request) or SALIVO_HINT.search(request)) and not (web or SEARCH_COMMAND.search(request) or PATCH_HINT.search(request) or MEDIA_HINT.search(request))))
+                    and not ((CODE_HINT.search(request) or WRITE_CODE_HINT.search(request) or SALIVO_HINT.search(request)) and not (web or explicit_search or PATCH_HINT.search(request) or MEDIA_HINT.search(request))))
         opener = draw_opener(request) if draw and step == 0 else ""
         ids = build_prompt(messages, prefill + opener, request, research, with_tools=tools_on, web=web_used, teacher=teacher)
         if thinking:
@@ -790,7 +1033,8 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
         # A drawing block is closed with ``` but the model sometimes writes </think> or </diagram>: stop there
         # outside reasoning the model must not write </think>: when it does, it starts repeating itself
         stop_list = (["</"] if opener else None if thinking else ["</think>", "<tool_response>", "</tool_response>", "This completes the expert Salivo systems developer guide", "```python\n# No external"])
-        text = opener + (yield from stream_step(ids, thinking, overrides, tools_on, stop_list))
+        step_overrides = sampling_for(request, messages, overrides)
+        text = opener + (yield from stream_step(ids, thinking, step_overrides, tools_on, stop_list))
         answer = text.split("</think>")[-1] if thinking else text
         call = parse_tool_call(answer) if tools_on else None
         key = call and json.dumps(call[1], sort_keys=True)
@@ -809,17 +1053,37 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
         if call:
             seen.add(key)
             before, call = call
-            web_used = web_used or call["name"] == "web_search"
             if call["name"] == "remember":
                 call["arguments"] = {"fact": tools.fact_from_request(str(call["arguments"].get("fact", "")), request)}
             result = last_result = tools.run_tool(call["name"], call["arguments"])
+            if call["name"] == "web_search" and is_web_search_ok(result):
+                web_used = True
             yield tool_event(call["name"], call["arguments"], result)
             # Multi-step tool chaining is enabled; duplicate calls are prevented via `seen` and MAX_TOOL_STEPS.
+            tool_msg = result if (call["name"] != "web_search" or is_web_search_ok(result)) else (
+                f"Search unavailable ({result[:120]}). Answer the user directly from your own knowledge without inventing URLs or placeholder citations."
+            )
             messages += [{"role": "assistant", "content": before.strip(), "tool_calls": [{"function": call}]},
-                         {"role": "tool", "content": result}]
+                         {"role": "tool", "content": tool_msg}]
             continue
-        # Salivo answers are compiled; a failing program gets up to MAX_SALIVO_FIXES automatic repair rounds
-        code = salivo_code(answer) if CODE_HINT.search(request) else None
+        # Guard against the model putting its real answer inside <think> and leaving only a stub/follow-up line after </think>
+        ans_stripped = answer.strip()
+        leaked_code = bool(WRITE_CODE_HINT.search(request)) and "```" not in ans_stripped
+        leaked_prose = (
+            len(ans_stripped) < 120
+            and not LOGIC_MATH_HINT.search(request)
+            and not SHORT_FORMAT_HINT.search(request)
+            and bool(re.match(r"^(next,|try\s|feel\s+free|would\s+you\s+like|what\s+do\s+you\s+think|does\s+that\s+make\s+sense|want\s+to\s+try|any\s+questions|let\s+me\s+know|hope\s+this|in\s+summary,?\s*$)", ans_stripped, re.I))
+        )
+        if (leaked_code or leaked_prose) and fixes == 0 and step == 0 and thinking:
+            retry_ids = build_prompt(messages, NO_THINK_PREFILL, request, research, with_tools=False, web=web_used, teacher=teacher)
+            retry_text = "".join(stream_step(retry_ids, False, {**step_overrides, "temperature": 0.2}, False, None))
+            if (leaked_code and "```" in retry_text) or (leaked_prose and len(retry_text.strip()) > len(ans_stripped)):
+                yield "\n\n" + retry_text.strip()
+                answer = retry_text
+                text = retry_text
+        # Explicit code-writing requests compile-check Salivo code; pure teaching/follow-up turns stay conversational
+        code = salivo_code(answer) if (WRITE_CODE_HINT.search(request) and not OTHER_LANG_HINT.search(request)) else None
         if code:
             result = tools.check_salivo(code)
             if result.startswith("OK"):
@@ -833,32 +1097,69 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
                                  {"role": "user", "content": f"The Salivo hardware sandbox intercepted and blocked that code:\n{result}\n"
                                                              "Rewrite the program to be completely safe without direct hardware access, raw disk handles, or destructive system calls."}]
                     continue
-            elif fixes >= MAX_SALIVO_FIXES or step == MAX_TOOL_STEPS:
-                # Optional Best-of-N fallback: sample alternative candidates at higher temperature to find one that compiles
-                found_compiling = False
-                if best_of_n > 1:
-                    alt_overrides = {**overrides, "temperature": max(0.65, float(overrides.get("temperature", SAMPLING["temperature"])))}
-                    for attempt in range(best_of_n - 1):
-                        alt_ids = build_prompt(messages, think_prefill(request, teacher=teacher), request, research, with_tools=False, web=web_used, teacher=teacher)
-                        alt_raw = "".join(stream_step(alt_ids, True, alt_overrides, False, None))
-                        alt_ans = alt_raw.split("</think>")[-1]
-                        alt_code = salivo_code(alt_ans)
-                        if alt_code:
-                            alt_res = tools.check_salivo(alt_code)
-                            if alt_res.startswith("OK"):
-                                yield f"\n\n<note>Best-of-{best_of_n} candidate #{attempt + 2} compiled cleanly (sf check)</note>\n\n"
-                                yield alt_ans.strip()
-                                found_compiling = True
-                                break
-                if not found_compiling:
-                    yield f"<note>Still fails sf check after {fixes} repair round(s): review before use</note>"
             else:
-                fixes += 1
-                yield tool_event("check_salivo", {}, result)
-                messages += [{"role": "assistant", "content": answer.strip()},
-                             {"role": "user", "content": f"The Salivo compiler rejected that code (repair attempt {fixes}/{MAX_SALIVO_FIXES}):\n{result}\n"
-                                                         "Analyze the root cause briefly, then reply with the corrected complete program."}]
-                continue
+                # Fast deterministic pass (up to 2 rounds: parser '++' then semantic 'let mut') verified immediately by Kiln
+                cur_code, cur_err, all_applied = code, result, []
+                for _ in range(2):
+                    fixed_code, applied_fixes = autofix_salivo(cur_code, cur_err)
+                    if not applied_fixes:
+                        break
+                    all_applied.extend(applied_fixes)
+                    cur_code = fixed_code
+                    cur_err = tools.check_salivo(cur_code)
+                    if cur_err.startswith("OK"):
+                        yield f"\n\n<note>Auto-fixed ({', '.join(all_applied[:5])}) and verified with Kiln (sf check)</note>\n\n```salivo\n{cur_code}\n```"
+                        return
+                if all_applied and not cur_err.startswith("Sandbox Security Violation"):
+                    code, result = cur_code, cur_err
+                if fixes >= MAX_SALIVO_FIXES or step == MAX_TOOL_STEPS:
+                    # Optional Best-of-N fallback: sample alternative candidates at higher temperature to find one that compiles
+                    found_compiling = False
+                    if best_of_n > 1:
+                        alt_overrides = {**overrides, "temperature": max(0.65, float(overrides.get("temperature", SAMPLING["temperature"])))}
+                        for attempt in range(best_of_n - 1):
+                            alt_ids = build_prompt(messages, think_prefill(request, teacher=teacher), request, research, with_tools=False, web=web_used, teacher=teacher)
+                            alt_raw = "".join(stream_step(alt_ids, True, alt_overrides, False, None))
+                            alt_ans = alt_raw.split("</think>")[-1]
+                            alt_code = salivo_code(alt_ans)
+                            if alt_code:
+                                alt_res = tools.check_salivo(alt_code)
+                                if alt_res.startswith("OK"):
+                                    yield f"\n\n<note>Best-of-{best_of_n} candidate #{attempt + 2} compiled cleanly (sf check)</note>\n\n"
+                                    yield alt_ans.strip()
+                                    found_compiling = True
+                                    break
+                    if not found_compiling:
+                        yield f"<note>Still fails sf check after {fixes} repair round(s): review before use</note>"
+                else:
+                    fixes += 1
+                    yield tool_event("check_salivo", {}, result)
+                    hints = []
+                    if "expected 'Vec<T>'" in result:
+                        hints.append("Import `Vec` AND every helper you call in the same line: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`.")
+                    if "declared immutable" in result:
+                        exact_fixes = []
+                        for lm in re.finditer(r"Line\s+(\d+)[^\n]*declared immutable: declare it 'let mut (\w+)'[^\n]*\n\s*-->\s*([^\n]+)", result):
+                            lno, var, src_line = lm.group(1), lm.group(2), lm.group(3).strip()
+                            if re.search(rf"\bfor\s*\(\s*let\s+{re.escape(var)}\b", src_line):
+                                fixed_line = re.sub(rf"\bfor\s*\(\s*let\s+{re.escape(var)}\b", f"for (let mut {var}", src_line)
+                                exact_fixes.append(f"Line {lno}: replace `{src_line}` with `{fixed_line}`")
+                            elif re.search(rf"\blet\s+{re.escape(var)}\b", src_line):
+                                fixed_line = re.sub(rf"\blet\s+{re.escape(var)}\b", f"let mut {var}", src_line)
+                                exact_fixes.append(f"Line {lno}: replace `{src_line}` with `{fixed_line}`")
+                        if exact_fixes:
+                            hints.append("Apply ALL of these exact line fixes:\n  " + "\n  ".join(exact_fixes))
+                        else:
+                            hints.append("Change EVERY flagged `let x =` (including inside `for (let x = ...)` headers) to `let mut x =`. Check every line number listed above.")
+                    if "'++' is not supported" in result or "'--' is not supported" in result:
+                        hints.append("Salivo does NOT support `++` or `--`. Replace every `i++` with `i += 1` or `i = i + 1` (and `i--` with `i -= 1` or `i = i - 1`).")
+                    if "no such symbol" in result.lower() or "undeclared" in result.lower():
+                        hints.append("Remove unused/non-existent symbols from imports and check exact Salivo stdlib names (`Vec, vecNew, push, get, set, veclen`).")
+                    hint_block = ("\nHint:\n- " + "\n- ".join(hints)) if hints else ""
+                    messages += [{"role": "assistant", "content": answer.strip()},
+                                 {"role": "user", "content": f"The Salivo compiler rejected that code (repair attempt {fixes}/{MAX_SALIVO_FIXES}):\n{result}{hint_block}\n"
+                                                             "Analyze the root cause briefly, then reply with the corrected complete program."}]
+                    continue
         if web_used and "http" not in answer:  # answers from the web always show where they came from
             sources = web_sources(messages)
             if sources:
@@ -908,6 +1209,10 @@ def parse_request(line):
             images = [i for i in req.get("images", []) if isinstance(i, dict)][:4]
             research = bool(req.get("research"))
             web = bool(req.get("web")) or research
+            if req.get("compact"):
+                extras["compact"] = True
+                if req.get("focus"):
+                    extras["compact_focus"] = str(req["focus"])[:300]
             if req.get("deep_debate"):
                 extras["deep_debate"] = True
             if req.get("consistency"):
@@ -924,6 +1229,8 @@ def parse_request(line):
             line, web = line[len("[SEARCH_WEB] "):].strip(), True
         history = [{"role": "user", "content": line}]
 
+    if history and extras.get("compact"):
+        return (history, False, False, False, [], False, extras)
     if history and history[-1]["role"] == "user":
         # Allow command override directly in user prompt: /teacher, /engineer, /direct, !teacher, !engineer
         user_msg = history[-1]["content"].strip()
@@ -1022,6 +1329,7 @@ def handle_client(conn):
                 "engine": "llama.cpp",
                 "quant": ACTIVE_META["quant"],
                 "lora": ACTIVE_META["lora"],
+                "lora_scale": ACTIVE_META["lora_scale"],
                 "context": ACTIVE_META["context"],
                 "permission_level": tools.get_permission_level(),
                 "backend": "kiln",

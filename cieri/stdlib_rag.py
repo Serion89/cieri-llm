@@ -132,16 +132,26 @@ def retrieve_stdlib_context(query: str, max_modules: int = 3, max_chars: int = 1
     if not scores:
         return ""
 
+    # High-frequency helper groups so core functions aren't crowded out by iterator/container types
+    CORE_GROUPS = {
+        "collections": ["Vec", "vecNew", "push", "get", "set", "veclen", "HashMap", "HashSet", "Deque"],
+        "math": ["abs", "min", "max", "sqrt", "pow"],
+        "core": ["outln", "out", "Option", "Result", "Drop"],
+    }
+
     ranked = sorted(scores.items(), key=lambda x: -x[1][0])[:max_modules]
     lines = ["Verified Salivo stdlib exports for this request (use exact module paths):"]
     total_len = len(lines[0])
     for mod_name, (_, matched) in ranked:
         info = modules[mod_name]
-        # Always surface exact matched symbols first in the import list
+        # Always surface exact matched symbols and core module helpers first
         chosen = []
         exact_set = {s for s in matched if s.lower() in q_set}
         for s in matched:
             if s in exact_set and s not in chosen:
+                chosen.append(s)
+        for s in CORE_GROUPS.get(mod_name, []):
+            if s in info["symbols"] and s not in chosen:
                 chosen.append(s)
         for s in matched:
             if s not in chosen:
@@ -154,7 +164,7 @@ def retrieve_stdlib_context(query: str, max_modules: int = 3, max_chars: int = 1
                 chosen.append(f["name"])
 
         import_line = f"><{info['module']}::{{{', '.join(chosen[:10])}}};"
-        sig_samples = [f["sig"] for f in info["funcs"] if f["name"] in matched][:3]
+        sig_samples = [f["sig"] for f in info["funcs"] if f["name"] in chosen][:4]
         if not sig_samples:
             sig_samples = [f["sig"] for f in info["funcs"][:2]]
 

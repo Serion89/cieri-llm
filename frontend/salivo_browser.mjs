@@ -1631,11 +1631,18 @@ function initCieriUI() {
 
   // Stream a reply for the session's conversation so far
   async function generateReply(session) {
-    // Stopped exchanges stay on screen but leave the model's context: a 1.5B model otherwise resumes them
+    // Stopped or compacted exchanges stay visible on screen but leave the model's context
     const msgs = session.messages;
-    const history = msgs
-      .filter((m, i) => !m.stopped && !(m.role === "user" && msgs[i + 1]?.stopped))
+    const recent = msgs
+      .filter((m, i) => !m.stopped && !m.compacted && !(m.role === "user" && msgs[i + 1]?.stopped))
       .map((m) => ({ role: m.role, content: m.context ? `${m.context}\n\n${m.text}` : m.payload || m.text }));
+    const history = session.summary
+      ? [
+          { role: "user", content: `[Compacted summary of earlier conversation]\n${session.summary}` },
+          { role: "assistant", content: "Understood — I have our earlier context in mind." },
+          ...recent,
+        ]
+      : recent;
     const turn = msgs[msgs.length - 1];
     const images = turn?.role === "user" ? turn.pendingImages || [] : [];
     const searching = activeModes.web || activeModes.research;
@@ -1722,9 +1729,86 @@ function initCieriUI() {
     if (session.id === activeSessionId) promptInput.focus();
   }
 
+  async function compactSession(session, focus = "") {
+    if (!session || isGenerating) return;
+    const eligible = session.messages.filter((m) => !m.stopped && !m.compacted);
+    const keepTail = eligible.length > 4 ? 2 : 0;
+    const toCompact = eligible.slice(0, eligible.length - keepTail);
+    if (toCompact.length < 2) {
+      const noteMsg = {
+        role: "assistant",
+        text: "Not enough earlier messages to compact yet. Have a couple more turns first, then run `/compact`.",
+        compacted: true,
+      };
+      session.messages.push(noteMsg);
+      saveSessions();
+      switchSession(session.id);
+      return;
+    }
+    const payloadMsgs = [];
+    if (session.summary) {
+      payloadMsgs.push({ role: "user", content: `[Previous summary]\n${session.summary}` });
+      payloadMsgs.push({ role: "assistant", content: "Got it." });
+    }
+    for (const m of toCompact) {
+      payloadMsgs.push({ role: m.role, content: m.context ? `${m.context}\n\n${m.text}` : m.payload || m.text });
+    }
+    const view = createAssistantView("Compacting conversation context...");
+    chatFeed.scrollTop = chatFeed.scrollHeight;
+    setGenerating(true);
+    try {
+      const resp = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: payloadMsgs, compact: true, focus, think: false, teacher: false }),
+      });
+      if (!resp.ok) throw new Error((await resp.text()).trim() || `HTTP ${resp.status}`);
+      const raw = await resp.text();
+      const parts = parseReply(raw);
+      const summary = parts.answer.trim();
+      if (summary) {
+        toCompact.forEach((m) => { m.compacted = true; });
+        session.summary = summary;
+        const msg = {
+          role: "assistant",
+          text: summary,
+          notes: parts.notes,
+          compacted: true,
+        };
+        session.messages.push(msg);
+        session.updated = Date.now();
+        saveSessions();
+        paintAssistant(view, { thought: "", answer: summary, thinking: false, tools: [], notes: parts.notes }, false, "", false);
+        addActions(view, msg, session.id === activeSessionId, session.messages.length - 1);
+      } else {
+        throw new Error("Compaction returned an empty summary.");
+      }
+    } catch (err) {
+      paintAssistant(view, { thought: "", answer: `Could not compact context: ${err.message}`, thinking: false, tools: [], notes: [] }, false, "", true);
+    } finally {
+      setGenerating(false);
+      if (session.id === activeSessionId) promptInput.focus();
+    }
+  }
+
   function sendMessage() {
     let text = promptInput.value.trim();
     if ((!text && currentAttachments.length === 0) || isGenerating) return;
+
+    // Built-in /compact command: summarize older turns to save context window tokens
+    const compactMatch = text.match(/^\/compact(?:\s+([\s\S]*))?$/i);
+    if (compactMatch && currentAttachments.length === 0) {
+      promptInput.value = "";
+      const session = activeSession();
+      chatViewport.className = "chat-viewport state-chat";
+      if (!session) {
+        const view = createAssistantView("");
+        paintAssistant(view, { thought: "", answer: "No active conversation to compact yet.", thinking: false, tools: [], notes: [] }, false, "", false);
+        return;
+      }
+      compactSession(session, compactMatch[1] || "");
+      return;
+    }
 
     const attachmentsToSend = currentAttachments;
     currentAttachments = [];

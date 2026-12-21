@@ -78,8 +78,11 @@ BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 _NOISE = re.compile(r"<(script|style|noscript|svg|nav|header|footer|aside|form|iframe)\b.*?</\1>", re.S | re.I)
 
 
-def _get(url, timeout=8, data=None):
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.8",
+WIKI_UA = "CieriLocalAssistant/0.2 (local desktop app; Python urllib)"
+
+
+def _get(url, timeout=8, data=None, user_agent=None):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": user_agent or BROWSER_UA, "Accept-Language": "en-US,en;q=0.8",
                                                           "Accept-Encoding": "gzip, deflate"})
     try:
         response = urllib.request.urlopen(req, timeout=timeout)
@@ -161,7 +164,7 @@ def wikipedia_search(query: str) -> str:
     try:
         api = ("https://en.wikipedia.org/w/api.php?action=query&list=search&utf8=&format=json&srlimit=3&srsearch="
                + urllib.parse.quote_plus(query))
-        results = json.loads(_get(api, 6)[0]).get("query", {}).get("search", [])
+        results = json.loads(_get(api, 6, user_agent=WIKI_UA)[0]).get("query", {}).get("search", [])
         if not results:
             return "No search results found."
         return "\n".join(f"[{x['title']}] https://en.wikipedia.org/wiki/{urllib.parse.quote(x['title'].replace(' ', '_'))}\n    "
