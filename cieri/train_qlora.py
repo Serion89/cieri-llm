@@ -47,7 +47,19 @@ COMPACT_SYSTEM_PROMPT = (
 )
 
 
-def load_system_prompt(compact: bool = False) -> str:
+def load_system_prompt(compact: bool = False, serve_prompt: bool = False) -> str:
+    if serve_prompt:
+        src = (BASE_DIR / "cieri" / "engine_server.py").read_text(encoding="utf-8")
+        import ast
+        tree = ast.parse(src)
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id == "COMPACT_CHAT_PROMPT":
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, str) and val.strip():
+                            return val
+        raise RuntimeError("Could not locate COMPACT_CHAT_PROMPT in cieri/engine_server.py")
     if compact:
         return COMPACT_SYSTEM_PROMPT
     src = (BASE_DIR / "cieri" / "engine_server.py").read_text(encoding="utf-8")
@@ -133,7 +145,7 @@ def train(args):
     from torch.utils.data import DataLoader, Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    system_prompt = load_system_prompt(compact=args.compact_system)
+    system_prompt = load_system_prompt(compact=args.compact_system, serve_prompt=args.serve_prompt)
     raw_samples = load_messages(Path(args.dataset), system_prompt, limit=args.limit, kiln_verify=args.kiln_verify)
     if not raw_samples:
         raise RuntimeError("No training samples available after filtering.")
@@ -355,6 +367,7 @@ if __name__ == "__main__":
     ap.add_argument("--min-steps", type=int, default=30, help="Minimum steps before --stop-loss can trigger")
     ap.add_argument("--save-adapter-only", action="store_true")
     ap.add_argument("--compact-system", action="store_true", help="Use compact ~75-token system prompt so full <think>+code fits in max_seq_len=768")
+    ap.add_argument("--serve-prompt", action="store_true", help="Use exact COMPACT_CHAT_PROMPT from cieri/engine_server.py (zero train/serve drift)")
     ap.add_argument("--export-quant", default="", choices=["", "q8_0", "q6_k", "q4_k_m", "q4_k_s", "iq4_xs", "q3_k_m", "q3_k_s", "q2_k"])
     ap.add_argument("--dry-run", action="store_true")
     train(ap.parse_args())

@@ -137,6 +137,7 @@ Salivo language notes (follow accurately):
 - Cleanup uses `impl Drop for T { func drop(self) { ... } }`. Errors use postfix `?` on `Result`/`Option`.
 - Always wrap Salivo code in fenced ```salivo ... ``` blocks.
 - Kiln backend CLI: `SALIVO_BACKEND=kiln sf build app.sal` or `sf run app.sal`. Do not mention GitHub pages, download links, or install steps unless asked.
+- Never output markdown links or invent documentation URLs (there is no `salivolang.org` website). Only include URLs copied verbatim from live web search results.
 """
 
 SALIVO_CODE_RULES = (
@@ -406,6 +407,205 @@ SALIVO_CORPORATE_HOAX_PATTERN = re.compile(
 )
 
 
+TRUSTED_REPO_URLS = (
+    "https://github.com/Serion89/cieri-llm",
+    "https://huggingface.co/serion78/cieri-7b-salivo",
+)
+FAKE_SALIVO_URL_RE = re.compile(
+    r"^https?://(?:[\w-]+\.)*(?:salivolang|salivo-lang|salivo)\.(?:org|dev|io|net|com|ai|xyz)\b"
+    r"|^https?://github\.com/salivo(?:[-_][\w-]+)?(?:/|$)",
+    re.I,
+)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_BARE_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+_SPECIAL_TAG_OPEN_RE = re.compile(r"<(think|tool_call|tool_result|note)>")
+
+
+def _normalize_url(url: str) -> str:
+    return url.rstrip(".,;:!?)/").lower()
+
+
+def _url_allowed(url: str, allowed_urls: set[str], strict_salivo: bool = False) -> bool:
+    norm = _normalize_url(url)
+    if norm in allowed_urls:
+        return True
+    if any(norm == t.lower() or norm.startswith(t.lower() + "/") for t in TRUSTED_REPO_URLS):
+        return True
+    if FAKE_SALIVO_URL_RE.match(url):
+        return False
+    if strict_salivo:
+        return False
+    return True
+
+
+def sanitize_links_text(text: str, allowed_urls: set[str], strict_salivo: bool = False) -> str:
+    """Defang hallucinated markdown/bare URLs in prose (e.g. fake salivolang.org docs links)."""
+    if not text or ("http" not in text):
+        return text
+
+    def _repl_md(m):
+        label, url = m.group(1), m.group(2)
+        return m.group(0) if _url_allowed(url, allowed_urls, strict_salivo) else label
+
+    out = _MD_LINK_RE.sub(_repl_md, text)
+    # Remove remaining disallowed bare URLs (avoid touching URLs already kept inside `](url)`)
+    def _repl_bare(m):
+        url = m.group(0)
+        start = m.start()
+        if start >= 2 and out[start - 2 : start] == "](":
+            return url
+        return url if _url_allowed(url, allowed_urls, strict_salivo) else ""
+
+    out = _BARE_URL_RE.sub(_repl_bare, out)
+    # Clean up awkward spacing left when a bare URL is dropped
+    return re.sub(r"[ \t]{2,}", " ", out)
+
+
+class StreamLinkFilter:
+    """Streaming sanitizer that defangs hallucinated links in prose while leaving code blocks,
+    <think>/<tool_call>/<tool_result>/<note> blocks, user URLs, and real web-search URLs untouched."""
+
+    def __init__(self, history, strict_salivo: bool = False):
+        self.strict_salivo = strict_salivo
+        self.allowed_urls = set()
+        for m in history:
+            if m.get("role") == "user":
+                for u in _BARE_URL_RE.findall(str(m.get("content", ""))):
+                    self.allowed_urls.add(_normalize_url(u))
+        self.buf = ""
+        self.tool_buf = ""
+        self.in_code = False
+        self.in_tag = None  # "think" | "tool_call" | "tool_result" | "note"
+
+    def _record_tool_urls(self, text: str):
+        for u in _BARE_URL_RE.findall(text):
+            self.allowed_urls.add(_normalize_url(u))
+
+    def feed(self, chunk: str) -> str:
+        self.buf += chunk
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        return self._drain(final=True)
+
+    def _drain(self, final: bool) -> str:
+        out = []
+        while self.buf:
+            if self.in_tag:
+                close_tok = f"</{self.in_tag}>"
+                idx = self.buf.find(close_tok)
+                if idx == -1:
+                    if not final:
+                        keep = len(close_tok) - 1
+                        if len(self.buf) > keep:
+                            piece = self.buf[:-keep]
+                            if self.in_tag == "tool_result":
+                                self.tool_buf += piece
+                            out.append(piece)
+                            self.buf = self.buf[-keep:]
+                        break
+                    else:
+                        if self.in_tag == "tool_result":
+                            self.tool_buf += self.buf
+                            self._record_tool_urls(self.tool_buf)
+                            self.tool_buf = ""
+                        out.append(self.buf)
+                        self.buf = ""
+                        break
+                end = idx + len(close_tok)
+                piece = self.buf[:end]
+                if self.in_tag == "tool_result":
+                    self.tool_buf += piece
+                    self._record_tool_urls(self.tool_buf)
+                    self.tool_buf = ""
+                out.append(piece)
+                self.buf = self.buf[end:]
+                self.in_tag = None
+                continue
+
+            if self.in_code:
+                idx = self.buf.find("```")
+                if idx == -1:
+                    if not final:
+                        keep = 2
+                        if len(self.buf) > keep:
+                            out.append(self.buf[:-keep])
+                            self.buf = self.buf[-keep:]
+                        break
+                    out.append(self.buf)
+                    self.buf = ""
+                    break
+                end = idx + 3
+                out.append(self.buf[:end])
+                self.buf = self.buf[end:]
+                self.in_code = False
+                continue
+
+            # Prose mode: locate earliest special transition (``` or <think>/<tool_call>/<tool_result>/<note>)
+            fence_idx = self.buf.find("```")
+            tag_m = _SPECIAL_TAG_OPEN_RE.search(self.buf)
+            tag_idx = tag_m.start() if tag_m else -1
+            cut = -1
+            kind = None
+            if fence_idx != -1 and (tag_idx == -1 or fence_idx < tag_idx):
+                cut, kind = fence_idx, "code"
+            elif tag_idx != -1:
+                cut, kind = tag_idx, "tag"
+
+            if cut != -1:
+                seg = self.buf[:cut]
+                out.append(sanitize_links_text(seg, self.allowed_urls, self.strict_salivo))
+                if kind == "code":
+                    out.append("```")
+                    self.buf = self.buf[cut + 3 :]
+                    self.in_code = True
+                else:
+                    tag_name = tag_m.group(1)
+                    out.append(tag_m.group(0))
+                    self.buf = self.buf[tag_m.end() :]
+                    self.in_tag = tag_name
+                continue
+
+            if final:
+                out.append(sanitize_links_text(self.buf, self.allowed_urls, self.strict_salivo))
+                self.buf = ""
+                break
+
+            # Hold back only incomplete trailing syntax markers (`[label](http...`, bare `http...`, partial `</`/`<t`/` ``` `)
+            hold = len(self.buf)
+            # 1. Partial code fence or special tag start at end
+            tail_bt = re.search(r"`{1,2}$", self.buf)
+            if tail_bt:
+                hold = min(hold, tail_bt.start())
+            tail_lt = re.search(r"<[a-z_]{0,11}$", self.buf)
+            if tail_lt:
+                hold = min(hold, tail_lt.start())
+            # 2. Potential markdown link `[label](url)` on the current line
+            last_lb = self.buf.rfind("[")
+            if last_lb != -1 and "\n" not in self.buf[last_lb:] and len(self.buf) - last_lb < 280:
+                tail = self.buf[last_lb:]
+                if "]" not in tail:
+                    hold = min(hold, last_lb)
+                elif re.match(r"\[[^\]]+\]\($", tail) or re.match(r"\[[^\]]+\]\(h[^\s)]*$", tail):
+                    hold = min(hold, last_lb)
+                elif re.match(r"\[[^\]]+\]$", tail):
+                    hold = min(hold, last_lb)
+            # 3. Partial bare `http...` URL at end
+            url_start = max(self.buf.rfind("http://"), self.buf.rfind("https://"))
+            if url_start != -1 and not re.search(r"[\s<>\"')\]]", self.buf[url_start:]) and len(self.buf) - url_start < 220:
+                hold = min(hold, url_start)
+            else:
+                partial_http = re.search(r"\b(h|ht|htt|http|https|https:|https:/)$", self.buf)
+                if partial_http:
+                    hold = min(hold, partial_http.start())
+
+            if hold > 0:
+                out.append(sanitize_links_text(self.buf[:hold], self.allowed_urls, self.strict_salivo))
+                self.buf = self.buf[hold:]
+            break
+        return "".join(out)
+
+
 def sanitize_salivo_authorship(text):
     """Ensure hallucinated author names or false corporate claims never leak in any response."""
     if not text:
@@ -440,9 +640,13 @@ ACTIVE_META = {
 def load_model():
     global llm
     default_7b = MODEL_DIR / "7b" / "Qwen2.5-Coder-7B-Instruct-IQ4_XS.gguf"
+    default_7b_lora_v3 = MODEL_DIR / "7b" / "cieri-salivo-7b-lora-v3.gguf"
     default_7b_lora_v2 = MODEL_DIR / "7b" / "cieri-salivo-7b-lora-v2.gguf"
     default_7b_lora_v1 = MODEL_DIR / "7b" / "cieri-salivo-7b-lora.gguf"
-    default_7b_lora = default_7b_lora_v2 if default_7b_lora_v2.exists() else default_7b_lora_v1
+    default_7b_lora = (
+        default_7b_lora_v3 if default_7b_lora_v3.exists()
+        else (default_7b_lora_v2 if default_7b_lora_v2.exists() else default_7b_lora_v1)
+    )
     override_path = os.environ.get("CIERI_MODEL_PATH", "").strip()
     lora_env = os.environ.get("CIERI_LORA_PATH", "").strip()
     disable_lora = lora_env.lower() in {"none", "off", "0", "false"}
@@ -468,9 +672,14 @@ def load_model():
     n_ctx = int(os.environ.get("CIERI_CTX", str(N_CTX)))
     if lora_path and not Path(lora_path).exists():
         raise FileNotFoundError(f"CIERI_LORA_PATH not found: {lora_path}")
-    # Default to a lighter LoRA scale (0.4) so Salivo syntax stays accurate without hurting interactive chat/teaching
+    # v3 was trained on the exact serving prompt (full scale=1.0 works cleanly); v1/v2 need lighter scale (0.4)
     raw_scale = os.environ.get("CIERI_LORA_SCALE", "").strip()
-    lora_scale = float(raw_scale) if raw_scale else (0.4 if is_large else 1.0)
+    if raw_scale:
+        lora_scale = float(raw_scale)
+    elif lora_path and "v3" in Path(lora_path).name.lower():
+        lora_scale = 1.0
+    else:
+        lora_scale = 0.4 if is_large else 1.0
     # use_mmap=True saves system physical RAM; n_batch=2048 speeds prompt prefill on RTX Tensor Cores
     llama_kwargs = dict(
         model_path=str(path),
@@ -1308,6 +1517,13 @@ def handle_window_command(action):
         return {"ok": False, "error": str(e), "maximized": False}
 
 
+def _format_plain(text: str) -> str:
+    text = re.sub(r"<tool_call>.*?</tool_call><tool_result>(.*?)</tool_result>", r"[tool] \1", text, flags=re.S)
+    text = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S)
+    text = re.sub(r"<tool_result>(.*?)</tool_result>", r"[tool] \1", text, flags=re.S)
+    return re.sub(r"<note>(.*?)</note>", r"\n[\1]", text, flags=re.S)
+
+
 def handle_client(conn):
     try:
         buffer = b""
@@ -1367,12 +1583,20 @@ def handle_client(conn):
             if perm_override:
                 os.environ["CIERI_PERMISSION_LEVEL"] = perm_override
             replies = generate(history, think, research, web, images, teacher, **extras)
+            link_filter = StreamLinkFilter(history, strict_salivo=salivo_in_context(history[-1]["content"], history))
             try:
                 for piece in replies:
+                    safe_piece = link_filter.feed(piece)
+                    if not safe_piece:
+                        continue
                     if plain:
-                        piece = re.sub(r"<tool_call>.*?</tool_call><tool_result>(.*?)</tool_result>", r"[tool] \1", piece, flags=re.S)
-                        piece = re.sub(r"<note>(.*?)</note>", r"\n[\1]", piece, flags=re.S)
-                    conn.sendall(sanitize_salivo_authorship(piece).encode("utf-8"))
+                        safe_piece = _format_plain(safe_piece)
+                    conn.sendall(sanitize_salivo_authorship(safe_piece).encode("utf-8"))
+                tail = link_filter.flush()
+                if tail:
+                    if plain:
+                        tail = _format_plain(tail)
+                    conn.sendall(sanitize_salivo_authorship(tail).encode("utf-8"))
             except OSError:
                 pass  # client hung up (Stop button / closed tab)
             finally:
