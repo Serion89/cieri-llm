@@ -124,8 +124,8 @@ FOLLOWUP_NOTE = (
 
 # Concise Salivo language notes (NO verbatim Hello World block to prevent lazy copy-paste loops)
 SALIVO_BRIEF = """
-Salivo language notes (follow accurately):
-- Identity: Salivo is an independent, high-performance systems programming language with its own standard library (`salivo.std.*`) — NOT affiliated with Facebook, Meta, Google, or any corporation.
+Salivo language notes (follow accurately; do NOT copy-paste this list verbatim):
+- Salivo is a standalone systems programming language with its own standard library (`salivo.std.*`).
 - Files start with a module header like `module app.main;`.
 - One stream import per module naming the type and every symbol you call (NEVER write `import` before `><`): `><salivo.std.core::{outln};`.
 - Entry point: `pub func main() -> int { ... return 0; }`.
@@ -370,14 +370,17 @@ def is_followup(request, history):
 def sampling_for(request, history, overrides):
     """Task-adaptive sampling: crisp for math/code, natural and non-repetitive for teaching and conversation."""
     merged = dict(SAMPLING)
+    has_prev_asst = any(m.get("role") == "assistant" and str(m.get("content", "")).strip() for m in history[:-1])
+    writing_code = bool(WRITE_CODE_HINT.search(request)) and not bool(TEACH_HINT.search(request))
     if "temperature" not in overrides:
-        writing_code = bool(WRITE_CODE_HINT.search(request)) and not bool(TEACH_HINT.search(request))
         if LOGIC_MATH_HINT.search(request) and not TEACH_HINT.search(request):
             merged["temperature"] = 0.0
         elif writing_code:
             merged["temperature"] = 0.25
         else:
-            merged["temperature"] = 0.5
+            merged["temperature"] = 0.55 if has_prev_asst else 0.5
+    if has_prev_asst and not writing_code and "presence_penalty" not in overrides:
+        merged["presence_penalty"] = 0.3
     merged.update(overrides)
     return merged
 
@@ -838,14 +841,27 @@ def build_prompt(history, prefill, request, research=False, with_tools=True, web
     is_salivo_ctx = salivo_in_context(request, history)
     is_writing_code = bool(WRITE_CODE_HINT.search(request))
     is_teaching = bool(TEACH_HINT.search(request))
+    has_prev_asst = any(m.get("role") == "assistant" and str(m.get("content", "")).strip() for m in history[:-1])
+    explicit_teach = bool(re.search(r"\b(teach me|i said teach|show me how|walk me through|from scratch|from start|from basic|first lesson|tutorial)\b", request, re.I))
     followup = is_followup(request, history)
     # On 7B (with or without LoRA), use the interactive tutor prompt so conversations stay natural and responsive
     if ACTIVE_META.get("parameters") == "7.6 Billion" or ACTIVE_META.get("lora"):
         base_prompt = COMPACT_CHAT_PROMPT
-        if teacher and (is_teaching or is_salivo_ctx or is_writing_code) and not followup:
+        if (teacher and (is_teaching or is_salivo_ctx or is_writing_code) and not followup) or (explicit_teach and not followup):
             base_prompt += TEACHER_NOTE
+        if explicit_teach and not followup:
+            base_prompt += (
+                "\nTeach RIGHT NOW: Do NOT give a marketing overview or repeat what Salivo is. "
+                "Jump straight into Lesson 1 with one short, complete fenced code example in the requested language, "
+                "explain its key lines clearly right below it, and end with one quick next-step prompt."
+            )
         if followup:
             base_prompt += FOLLOWUP_NOTE
+        elif has_prev_asst:
+            base_prompt += (
+                "\nConversation progression: Do NOT repeat or paraphrase your previous reply or re-introduce the topic. "
+                "Move directly forward and answer the user's new request with concrete, fresh content."
+            )
     else:
         base_prompt = (CIERI_SYSTEM_PROMPT if teacher else CIERI_ENGINEER_PROMPT) + (FOLLOWUP_NOTE if followup else "")
     salivo_ref = (SALIVO_BRIEF + (SALIVO_CODE_RULES if is_writing_code else "")) if is_salivo_ctx else ""
