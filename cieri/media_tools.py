@@ -37,6 +37,11 @@ def _wrap_html(code: str) -> str:
     return f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body style='margin:0'>{code}</body></html>"
 
 
+def is_html_code(code: str) -> bool:
+    """HTML/Canvas/SVG animations render in the browser; anything else is a Python draw_frame script."""
+    return any(tok in code.lower() for tok in ("<html", "<canvas", "<svg", "<div", "<style"))
+
+
 def _launch_browser(playwright):
     """Use Playwright's Chromium if installed, else reuse system Chrome or Edge (zero extra download)."""
     last_err = None
@@ -164,7 +169,7 @@ def render_animation_or_video(
     n_frames = max(2, min(360, int(round(fps_i * dur))))
 
     frames = []
-    is_html = any(tok in code.lower() for tok in ("<html", "<canvas", "<svg", "<div", "<style"))
+    is_html = is_html_code(code)  # Python scripts run in-process: tools.py allows them only at permission level full
     try:
         import io
         import numpy as np

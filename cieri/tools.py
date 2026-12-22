@@ -4,14 +4,19 @@ import base64
 import datetime
 import gzip
 import html
+import ipaddress
 import json
 import math
 import operator
 import os
 import re
+import shlex
+import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,18 +86,44 @@ _NOISE = re.compile(r"<(script|style|noscript|svg|nav|header|footer|aside|form|i
 WIKI_UA = "CieriLocalAssistant/0.2 (local desktop app; Python urllib)"
 
 
-def _get(url, timeout=8, data=None, user_agent=None):
+def host_is_public(url: str) -> bool:
+    """True when every address the URL's host resolves to is a public internet address
+    (not loopback, private LAN, link-local or cloud metadata)."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except OSError:
+        return True  # unresolvable: the request itself fails
+    return all(ipaddress.ip_address(info[4][0].split("%")[0]).is_global for info in infos)
+
+
+class _PublicRedirects(urllib.request.HTTPRedirectHandler):
+    """A public page must not redirect the fetcher onto a local service."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not host_is_public(newurl):
+            raise urllib.error.URLError("redirect to a private or local address refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _get(url, timeout=8, data=None, user_agent=None, public_only=False):
+    if public_only and not host_is_public(url):
+        raise urllib.error.URLError("refusing to open a private or local address")
     req = urllib.request.Request(url, data=data, headers={"User-Agent": user_agent or BROWSER_UA, "Accept-Language": "en-US,en;q=0.8",
                                                           "Accept-Encoding": "gzip, deflate"})
+    handlers = [_PublicRedirects()] if public_only else []
     try:
-        response = urllib.request.urlopen(req, timeout=timeout)
+        response = urllib.request.build_opener(*handlers).open(req, timeout=timeout)
     except urllib.error.URLError as e:
         # This PC's Windows certificate store holds an expired intermediate that breaks some sites (e.g. Wikipedia);
         # certifi's bundle verifies them correctly
         if not isinstance(e.reason, ssl.SSLCertVerificationError):
             raise
         import certifi
-        response = urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context(cafile=certifi.where()))
+        https = urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where()))
+        response = urllib.request.build_opener(*handlers, https).open(req, timeout=timeout)
     with response as r:
         body = r.read(5_000_000)
         encoding = (r.headers.get("Content-Encoding") or "").lower()
@@ -113,9 +144,10 @@ def page_text(page_html, limit):
     return (html.unescape(" ".join(title.group(1).split())) if title else ""), text[:limit]
 
 
-def fetch_page(url, limit=4000):
+def fetch_page(url, limit=4000, public_only=True):
+    """Readable text of a page. Model-chosen URLs may only reach public hosts; links the user pasted may be local."""
     try:
-        page, final = _get(url)
+        page, final = _get(url, public_only=public_only)
         title, text = page_text(page, limit)
         return f"{title}\n{final}\n{text}" if text else f"{final}: no readable text."
     except Exception as e:
@@ -140,11 +172,12 @@ def search_results(query, count=6):
     return results
 
 
-def web_search(query: str, deep: bool = False) -> str:
-    """Search the whole web and read the top pages; with a URL, read that page."""
+def web_search(query: str, deep: bool = False, allow_private: bool = False) -> str:
+    """Search the whole web and read the top pages; with a URL, read that page.
+    allow_private is only for a URL the user typed themselves."""
     query = query.strip()
     if re.match(r"https?://", query):
-        return fetch_page(query, 3500)
+        return fetch_page(query, 3500, public_only=not allow_private)
     try:
         results = search_results(query)
     except Exception as e:
@@ -230,9 +263,14 @@ def read_image(data_b64: str, name: str = "image") -> str:
 
 # ------------------------------------------------------------------ Salivo compiler
 def check_salivo(code: str) -> str:
-    """Type-checks Salivo code with `sf check` inside a strict hardware and process sandbox."""
-    res = sandboxed_check_salivo(code, timeout=8.0)
-    return res["message"]
+    """Type-checks Salivo code with `sf check` (the code is never executed)."""
+    return sandboxed_check_salivo(code, timeout=8.0)["message"]
+
+
+def run_salivo(code: str) -> str:
+    """Build with Kiln (capability-denying link) and run at Low integrity inside a Job Object."""
+    res = sandboxed_run_salivo(code, timeout=15)
+    return f"{res['status']}: {res['message']}"
 
 
 # ------------------------------------------------------------------ memory
@@ -270,15 +308,82 @@ def remember(fact: str) -> str:
     return f"Saved to memory: {fact}"
 
 
+# ------------------------------------------------------------------ permission levels
+# readonly: look only. safe (default): also write workspace files, git add/commit, sandboxed runs.
+# full: anything except hard-destructive system commands, including unsandboxed shell and Python.
+# CIERI_PERMISSION_LEVEL, read when the engine starts a request, is the ceiling: a client may only ask for less.
+LEVELS = ("readonly", "safe", "full")
+_request = threading.local()
+
+
+def server_permission_level() -> str:
+    lvl = os.environ.get("CIERI_PERMISSION_LEVEL", "safe").strip().lower()
+    return lvl if lvl in LEVELS else "safe"
+
+
+def set_request_permission(level):
+    """The level a client asked for, for this thread's request (None clears it). It can never exceed the ceiling."""
+    _request.level = level if level in LEVELS else None
+
+
+def get_permission_level() -> str:
+    ceiling = server_permission_level()
+    asked = getattr(_request, "level", None)
+    return asked if asked and LEVELS.index(asked) < LEVELS.index(ceiling) else ceiling
+
+
+def _denied(minimum: str, action: str) -> str | None:
+    level = get_permission_level()
+    if LEVELS.index(level) >= LEVELS.index(minimum):
+        return None
+    return (f"BLOCKED ({level}): {action} needs permission level '{minimum}' "
+            f"(the engine's ceiling is CIERI_PERMISSION_LEVEL={server_permission_level()})")
+
+
 # ------------------------------------------------------------------ scoped workspace tools
+_SECRET_NAME = re.compile(
+    r"^(\.env(\..+)?|.+\.(pem|key|pfx|p12|kdbx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|"
+    r"credentials(\.json)?|secrets?\.(json|ya?ml|toml)|\.netrc|\.npmrc|\.pypirc|\.git-credentials)$", re.I)
+HARNESS_DIR = BASE_DIR / "cieri"
+
+
+def _workspace() -> Path:
+    return Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
+
+
 def _workspace_path(rel_path: str) -> tuple[Path | None, str | None]:
-    workspace = Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
+    workspace = _workspace()
     try:
         target = (workspace / (rel_path or ".")).resolve()
         target.relative_to(workspace)
         return target, None
     except (ValueError, OSError):
         return None, f"error: path '{rel_path}' escapes workspace '{workspace}'."
+
+
+def is_secret_path(path: Path) -> bool:
+    """Credentials and git internals are never read into the model's context (they could leak through web_search)."""
+    return bool(_SECRET_NAME.match(path.name)) or ".git" in path.parts
+
+
+def _writable(rel_path: str) -> tuple[Path | None, str | None]:
+    """A workspace path the model may write: never git internals (hooks run code), credentials,
+    or, below full, the harness's own source (it would lift its own limits at the next start)."""
+    denied = _denied("safe", "writing files")
+    if denied:
+        return None, denied
+    target, err = _workspace_path(rel_path)
+    if err:
+        return None, err
+    if ".git" in target.parts or _SECRET_NAME.match(target.name):
+        return None, f"error: writing '{rel_path}' is not allowed (git internals or credentials)."
+    try:
+        target.relative_to(HARNESS_DIR.resolve())
+        if get_permission_level() != "full":
+            return None, f"BLOCKED ({get_permission_level()}): the harness's own source ({HARNESS_DIR.name}/) is writable only at level 'full'."
+    except ValueError:
+        pass
+    return target, None
 
 
 try:
@@ -294,12 +399,6 @@ def repo_map_tool(directory: str = ".") -> str:
     if not target.is_dir():
         return f"error: directory not found: {directory}"
     return build_repo_map(target)
-
-
-def run_salivo(code: str) -> str:
-    """Compile and execute Salivo code with the Kiln backend inside the hardware-isolated sandbox."""
-    res = sandboxed_run_salivo(code, timeout=15, deny_caps="net")
-    return f"{res['status']}: {res['message']}"
 
 
 def list_files(directory: str = ".") -> str:
@@ -324,6 +423,8 @@ def read_file_tool(path: str, start_line: str = "1", end_line: str = "120") -> s
     target, err = _workspace_path(path)
     if err:
         return err
+    if is_secret_path(target):
+        return f"error: '{path}' holds credentials or git internals and is not readable by tools."
     if not target.is_file():
         return f"error: file not found: {path}"
     try:
@@ -337,7 +438,7 @@ def read_file_tool(path: str, start_line: str = "1", end_line: str = "120") -> s
 
 
 def search_code(query: str) -> str:
-    workspace = Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
+    workspace = _workspace()
     if not query.strip():
         return "error: empty search query"
     skip = {".git", "__pycache__", "node_modules", ".cache", "corpus", "datasets", "cieri_salivo_model"}
@@ -349,11 +450,12 @@ def search_code(query: str) -> str:
             if Path(fname).suffix.lower() not in {".sal", ".py", ".js", ".mjs", ".ts", ".json", ".md", ".css", ".html", ".toml"}:
                 continue
             fpath = Path(root) / fname
+            if is_secret_path(fpath):
+                continue
             try:
                 for idx, line in enumerate(fpath.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                     if q_low in line.lower():
-                        rel = fpath.relative_to(workspace)
-                        hits.append(f"{rel}:{idx}: {line.strip()[:140]}")
+                        hits.append(f"{fpath.relative_to(workspace)}:{idx}: {line.strip()[:140]}")
                         if len(hits) >= 25:
                             return "\n".join(hits)
             except OSError:
@@ -361,9 +463,30 @@ def search_code(query: str) -> str:
     return "\n".join(hits) or f"No matches for '{query}'"
 
 
-# ------------------------------------------------------------------ permission-gated git & shell
-PERMISSION_LEVEL = os.environ.get("CIERI_PERMISSION_LEVEL", "safe").strip().lower()  # readonly | safe | full
+MAX_WRITE_BYTES = 256_000
 
+
+def write_file(path: str, content: str) -> str:
+    """Create a NEW file inside the workspace (existing files are changed with patch_file). .sal files are sf-checked."""
+    target, err = _writable(path)
+    if err:
+        return err
+    if target.exists():
+        return f"error: {path} already exists; use patch_file to change it."
+    data = content.encode("utf-8")
+    if len(data) > MAX_WRITE_BYTES:
+        return f"error: content is {len(data)} bytes; the limit is {MAX_WRITE_BYTES}."
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".cieri-tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+    note = ""
+    if target.suffix.lower() == ".sal":
+        note = "\n" + sandboxed_check_salivo(content)["message"]
+    return f"OK: created {path} ({len(data)} bytes){note}"
+
+
+# ------------------------------------------------------------------ permission-gated git & shell
 _HARD_BLOCK_RE = re.compile(
     r"\b(format\s+[a-zA-Z]:|diskpart|fdisk|mkfs|vssadmin\s+delete|bcdedit\s+/delete|"
     r"rm\s+-rf\s+(/|\\|[a-zA-Z]:)|del\s+/[fsq]+\s+[a-zA-Z]:\\|rmdir\s+/[sq]+\s+[a-zA-Z]:\\|"
@@ -371,167 +494,210 @@ _HARD_BLOCK_RE = re.compile(
     re.I,
 )
 _GIT_READONLY = {"status", "diff", "log", "show", "branch", "tag", "rev-parse", "ls-files", "blame", "shortlog"}
+_GIT_LIST_ONLY = {"branch", "tag"}  # at readonly these may only list
+_GIT_LIST_FLAGS = {"-a", "-r", "-v", "-vv", "-l", "--list", "--all", "--remotes", "--show-current"}
 _GIT_SAFE_WRITE = {"add", "commit", "switch", "checkout", "stash", "restore", "merge", "cherry-pick", "init"}
 _GIT_DANGEROUS_RE = re.compile(r"(--force\b|-f\b\s+.*push|push\s+.*--force|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D\b)", re.I)
-
-_SHELL_READONLY_PREFIXES = ("dir", "ls", "pwd", "type ", "cat ", "echo ", "where ", "whoami", "python --version", "sf --version", "git status", "git diff", "git log")
-_SHELL_SAFE_PREFIXES = _SHELL_READONLY_PREFIXES + (
-    "python ", "pytest", "sf check", "sf build", "sf run", "git ", "get-childitem", "get-content", "select-string", "test-path",
-)
-
-
-def get_permission_level() -> str:
-    lvl = os.environ.get("CIERI_PERMISSION_LEVEL", PERMISSION_LEVEL).strip().lower()
-    return lvl if lvl in {"readonly", "safe", "full"} else "safe"
+# Options that run another program, write outside the work tree or point git at another repository
+_GIT_ESCAPE_RE = re.compile(
+    r"(?:^|\s)(-c|-C|--git-dir|--work-tree|--exec-path|--config-env|--upload-pack|--receive-pack|--exec|--output|"
+    r"--ext-diff|--textconv|--namespace|--super-prefix)(?:=|\s|$)", re.I)
 
 
-def check_command_permission(command: str, kind: str = "shell") -> tuple[bool, str]:
-    """Return (allowed, reason) for a shell or git command under CIERI_PERMISSION_LEVEL."""
+def _split_args(command: str) -> list[str]:
+    raw = shlex.split(command, posix=(os.name != "nt"))
+    # On Windows posix=False keeps the outer quotes around arguments such as commit messages: strip them
+    return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ("'", '"') else a for a in raw]
+
+
+def check_command_permission(command: str, kind: str = "git") -> tuple[bool, str]:
+    """(allowed, reason) for a git command (without the leading 'git') under the current permission level."""
     cmd = " ".join(command.strip().split())
     if not cmd:
         return False, "empty command"
     if _HARD_BLOCK_RE.search(cmd):
         return False, "blocked hard-destructive system command"
-
     level = get_permission_level()
-    if kind == "git":
-        parts = cmd.split()
-        sub = parts[0].lower() if parts else ""
-        if level == "readonly":
-            if sub in _GIT_READONLY:
-                return True, "readonly allowed"
-            return False, f"permission level 'readonly' denies 'git {sub}'"
-        if level == "safe":
-            if _GIT_DANGEROUS_RE.search(cmd):
-                return False, f"permission level 'safe' blocks destructive git flags in 'git {cmd}' (set CIERI_PERMISSION_LEVEL=full to allow)"
-            if sub in _GIT_READONLY or sub in _GIT_SAFE_WRITE:
-                return True, "safe git allowed"
-            if sub == "push":
-                return False, "permission level 'safe' blocks 'git push' (set CIERI_PERMISSION_LEVEL=full to allow)"
-            return False, f"permission level 'safe' denies 'git {sub}'"
+    if level == "full":
         return True, "full git allowed"
-
-    # kind == "shell"
-    low = cmd.lower()
+    if _GIT_ESCAPE_RE.search(" " + cmd):
+        return False, f"permission level '{level}' blocks git options that run programs or leave the repository"
+    parts = cmd.split()
+    sub = parts[0].lower()
     if level == "readonly":
-        if any(low == p.strip() or low.startswith(p) for p in _SHELL_READONLY_PREFIXES) and not any(tok in low for tok in ("&&", "||", ";", "|", ">")):
+        if sub in _GIT_LIST_ONLY and not all(a in _GIT_LIST_FLAGS for a in parts[1:]):
+            return False, f"permission level 'readonly' only lists with 'git {sub}'"
+        if sub in _GIT_READONLY:
             return True, "readonly allowed"
-        return False, f"permission level 'readonly' denies shell command '{cmd[:60]}'"
-    if level == "safe":
-        if _GIT_DANGEROUS_RE.search(cmd):
-            return False, "permission level 'safe' blocks destructive git flags"
-        if any(low == p.strip() or low.startswith(p) for p in _SHELL_SAFE_PREFIXES):
-            return True, "safe shell allowed"
-        return False, f"permission level 'safe' denies command '{cmd[:60]}' (set CIERI_PERMISSION_LEVEL=full to allow)"
-    return True, "full shell allowed"
+        return False, f"permission level 'readonly' denies 'git {sub}'"
+    if _GIT_DANGEROUS_RE.search(cmd):
+        return False, f"permission level 'safe' blocks destructive git flags in 'git {cmd}' (set CIERI_PERMISSION_LEVEL=full to allow)"
+    if sub in _GIT_READONLY or sub in _GIT_SAFE_WRITE:
+        return True, "safe git allowed"
+    if sub == "push":
+        return False, "permission level 'safe' blocks 'git push' (set CIERI_PERMISSION_LEVEL=full to allow)"
+    return False, f"permission level 'safe' denies 'git {sub}'"
 
 
 try:
-    from cieri.media_tools import generate_pdf, render_animation_or_video, render_html_image
+    from cieri.media_tools import generate_pdf, is_html_code, render_animation_or_video, render_html_image
 except ImportError:
-    from media_tools import generate_pdf, render_animation_or_video, render_html_image
+    from media_tools import generate_pdf, is_html_code, render_animation_or_video, render_html_image
 
 
 def git_command(command: str) -> str:
-    """Run a permission-checked git command inside CIERI_WORKSPACE."""
-    workspace = Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
+    """Run a permission-checked git command inside CIERI_WORKSPACE (never through a shell)."""
     cmd_str = re.sub(r"^\s*git\s+", "", command.strip(), flags=re.I)
     allowed, reason = check_command_permission(cmd_str, kind="git")
     if not allowed:
         return f"BLOCKED ({get_permission_level()}): {reason}"
     try:
-        import shlex
-        raw_args = shlex.split(cmd_str, posix=(os.name != "nt"))
-        # On Windows posix=False keeps literal outer quotes around commit messages: strip them cleanly
-        args = ["git"] + [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ("'", '"') else a for a in raw_args]
-        proc = subprocess.run(args, cwd=workspace, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(["git"] + _split_args(cmd_str), cwd=_workspace(), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()[:4000]
         return f"exit={proc.returncode} (level={get_permission_level()})\n{out or '(no output)'}"
     except Exception as exc:
         return f"error: git failed: {exc}"
 
 
+# Below full there is no shell: one plain command, run directly. Operators would chain other programs.
+_SHELL_META = re.compile(r"[&|;<>`^%\r\n]|\$\(")
+_SF_READONLY = {"check", "--version", "version"}
+_SF_SAFE = _SF_READONLY | {"build", "fmt", "lint", "doc"}  # `sf run` / `sf test` execute code unsandboxed: full only
+
+
+def _shell_builtin(argv: list[str]) -> str | None:
+    """ls/dir, cat/type, pwd and echo are answered in-process, inside the workspace jail."""
+    name = argv[0].lower()
+    args = [a for a in argv[1:] if not a.startswith(("-", "/"))]
+    if name in ("ls", "dir"):
+        return list_files(args[0] if args else ".")
+    if name in ("cat", "type"):
+        return read_file_tool(args[0]) if args else "error: usage: cat <file>"
+    if name == "pwd":
+        return str(_workspace())
+    if name == "echo":
+        return " ".join(argv[1:])
+    return None
+
+
+def _shell_permission(argv: list[str], level: str) -> tuple[bool, str]:
+    name = Path(argv[0]).name.lower().removesuffix(".exe")
+    if name == "sf":
+        sub = argv[1].lower() if len(argv) > 1 else ""
+        allowed = _SF_SAFE if level == "safe" else _SF_READONLY
+        if sub in allowed:
+            return True, ""
+        return False, f"'sf {sub}' is not allowed at level '{level}' (run code with the sandboxed run_salivo tool, or set CIERI_PERMISSION_LEVEL=full)"
+    if name == "python" and argv[1:] in (["--version"], ["-V"]):
+        return True, ""
+    if name in ("whoami", "where"):
+        return True, ""
+    return False, (f"'{name}' is not allowed at level '{level}': below 'full' only ls/dir, cat/type, pwd, echo, where, whoami, "
+                   f"python --version, git and sf {'/'.join(sorted(_SF_SAFE if level == 'safe' else _SF_READONLY))} run")
+
+
 def run_shell(command: str) -> str:
-    """Run a permission-checked terminal/shell command inside CIERI_WORKSPACE."""
-    workspace = Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
-    allowed, reason = check_command_permission(command, kind="shell")
-    if not allowed:
-        return f"BLOCKED ({get_permission_level()}): {reason}"
+    """Run a permission-checked command inside CIERI_WORKSPACE. Only level full gets a real shell."""
+    cmd = " ".join(command.strip().split())
+    level = get_permission_level()
+    if not cmd:
+        return "error: empty command"
+    if _HARD_BLOCK_RE.search(cmd):
+        return f"BLOCKED ({level}): blocked hard-destructive system command"
     try:
-        proc = subprocess.run(
-            command,
-            cwd=workspace,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        if level == "full":
+            proc = subprocess.run(command, cwd=_workspace(), shell=True, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
+        else:
+            if _SHELL_META.search(command):
+                return f"BLOCKED ({level}): shell operators (& | ; < > ` ^ % $( ) need level 'full'; send one plain command"
+            argv = _split_args(command)
+            if argv[0].lower() == "git":
+                return git_command(command)
+            builtin = _shell_builtin(argv)
+            if builtin is not None:
+                return builtin
+            allowed, reason = _shell_permission(argv, level)
+            if not allowed:
+                return f"BLOCKED ({level}): {reason}"
+            exe = shutil.which(argv[0])
+            if not exe or (os.name == "nt" and not exe.lower().endswith(".exe")):
+                return f"error: '{argv[0]}' is not an installed program"
+            proc = subprocess.run([exe] + argv[1:], cwd=_workspace(), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=30, stdin=subprocess.DEVNULL)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()[:4000]
-        return f"exit={proc.returncode} (level={get_permission_level()})\n{out or '(no output)'}"
+        return f"exit={proc.returncode} (level={level})\n{out or '(no output)'}"
     except subprocess.TimeoutExpired:
         return "error: shell command timed out (30s)"
     except Exception as exc:
         return f"error: shell failed: {exc}"
 
 
+# ------------------------------------------------------------------ media (writes files; Python frames run in-process)
+def _media_generate_pdf(output_path: str, title: str, content: str) -> str:
+    _, err = _writable(output_path)
+    return err or generate_pdf(output_path, title, content)
+
+
+def _media_render_image(output_path: str, code: str, width: str = "1280", height: str = "720") -> str:
+    _, err = _writable(output_path)
+    return err or render_html_image(output_path, code, width, height)
+
+
+def _media_render_animation(output_path: str, code: str, width: str = "640", height: str = "360",
+                            fps: str = "20", duration_s: str = "2") -> str:
+    _, err = _writable(output_path)
+    if err:
+        return err
+    if not is_html_code(code) and get_permission_level() != "full":
+        return (f"BLOCKED ({get_permission_level()}): a Python draw_frame script runs unsandboxed, so it needs level 'full'. "
+                "Use HTML/Canvas with window.renderFrame(t) instead.")
+    return render_animation_or_video(output_path, code, width, height, fps, duration_s)
+
+
 # ------------------------------------------------------------------ smartenup patcher
 PATCHER_SCRIPT = Path(os.environ.get(
     "CIERI_PATCHER_PATH",
-    r"C:\Users\sahil\.gemini\config\skills\smartenup\scripts\patcher.py",
+    str(Path.home() / ".gemini" / "config" / "skills" / "smartenup" / "scripts" / "patcher.py"),
 ))
 
 
 def patch_file(path: str, start_anchor: str, end_anchor: str, replacement: str) -> str:
-    """Safely patch a file inside CIERI_WORKSPACE using the deterministic smartenup patcher."""
-    workspace = Path(os.environ.get("CIERI_WORKSPACE", str(BASE_DIR))).resolve()
-    try:
-        target = (workspace / path).resolve()
-        target.relative_to(workspace)
-    except (ValueError, OSError):
-        return f"error: path '{path}' escapes workspace '{workspace}'."
+    """Patch a workspace file with the deterministic smartenup patcher (unique anchors, atomic swap).
+    A .sal file that passed sf check on its own must still pass after the patch."""
+    target, err = _writable(path)
+    if err:
+        return err
     if not target.is_file():
-        return f"error: file not found: {target}"
+        return f"error: file not found: {path}"
     if not PATCHER_SCRIPT.is_file():
-        return f"error: smartenup patcher not found at {PATCHER_SCRIPT}"
+        return f"error: smartenup patcher not found at {PATCHER_SCRIPT} (set CIERI_PATCHER_PATH)"
+
+    if target.suffix.lower() == ".sal":
+        orig = target.read_text(encoding="utf-8")
+        s_idx = orig.find(start_anchor)
+        e_idx = orig.find(end_anchor, s_idx + len(start_anchor)) if s_idx >= 0 else -1
+        if s_idx >= 0 and e_idx >= 0:
+            candidate = orig[:s_idx] + replacement + orig[e_idx + len(end_anchor):]
+            # Files that import sibling modules cannot be checked alone: compare against the original instead
+            if sandboxed_check_salivo(orig, backend="kiln")["status"] == "OK":
+                chk = sandboxed_check_salivo(candidate, backend="kiln")
+                if chk["status"] != "OK":
+                    return f"error: Salivo pre-patch check failed ({chk['status']}): {chk['message']}"
 
     with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False) as tf:
         tf.write(replacement)
         patch_path = Path(tf.name)
     try:
-        cmd = [
-            os.environ.get("PYTHON", "python"),
-            str(PATCHER_SCRIPT),
-            "--target", str(target),
-            "--start", start_anchor,
-            "--end", end_anchor,
-            "--patch-file", str(patch_path),
-        ]
-        # Pre-check Salivo syntax with Kiln before writing when patching .sal files
-        if target.suffix.lower() == ".sal":
-            orig = target.read_text(encoding="utf-8")
-            s_idx = orig.find(start_anchor)
-            e_idx = orig.find(end_anchor, s_idx + len(start_anchor)) if s_idx >= 0 else -1
-            if s_idx >= 0 and e_idx >= 0:
-                candidate = orig[:s_idx] + replacement + orig[e_idx + len(end_anchor):]
-                prev_b = os.environ.get("SALIVO_BACKEND")
-                try:
-                    os.environ["SALIVO_BACKEND"] = "kiln"
-                    chk = sandboxed_check_salivo(candidate)
-                finally:
-                    if prev_b is None:
-                        os.environ.pop("SALIVO_BACKEND", None)
-                    else:
-                        os.environ["SALIVO_BACKEND"] = prev_b
-                if chk["status"] != "OK":
-                    return f"error: Salivo pre-patch check failed ({chk['status']}): {chk['message']}"
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        cmd = [os.environ.get("PYTHON", "python"), str(PATCHER_SCRIPT), "--target", str(target),
+               "--start", start_anchor, "--end", end_anchor, "--patch-file", str(patch_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode != 0:
             return f"error: patcher failed:\n{out[:1200]}"
         # Remove smartenup's temporary .bak file after a verified atomic swap so git repos stay spotless
-        bak_path = target.with_suffix(target.suffix + ".bak")
-        if bak_path.is_file():
-            bak_path.unlink(missing_ok=True)
+        target.with_suffix(target.suffix + ".bak").unlink(missing_ok=True)
         return f"OK: patched {path}\n{out[:1500]}"
     except Exception as e:
         return f"error: patch_file exception: {e}"
@@ -553,9 +719,9 @@ TOOLS = {
     "current_time": (current_time, _schema("current_time", "The current local date and time.")),
     "web_search": (web_search, _schema("web_search", "Search the whole internet and read the top pages; pass a URL to read that page.",
                                        query="Search words, or a full URL to open")),
-    "check_salivo": (check_salivo, _schema("check_salivo", "Check that Salivo code compiles in an isolated hardware sandbox; blocks dangerous hardware/disk access.",
+    "check_salivo": (check_salivo, _schema("check_salivo", "Parse and type-check Salivo code with sf check (the code is not run).",
                                            code="Complete Salivo source code")),
-    "run_salivo": (run_salivo, _schema("run_salivo", "Compile and execute Salivo code with the Kiln backend (--deny net) in an isolated hardware sandbox and return stdout/errors.",
+    "run_salivo": (run_salivo, _schema("run_salivo", "Build Salivo code with Kiln (network denied) and run it in a sandbox (Low integrity, Job Object, timeout); returns exit code, stdout and errors.",
                                        code="Complete Salivo source code")),
     "list_files": (list_files, _schema("list_files", "List files and folders in a directory inside the workspace.",
                                        directory="Relative directory path inside the workspace")),
@@ -571,23 +737,26 @@ TOOLS = {
                                          command="Git subcommand and args, e.g. 'status' or 'diff --stat'")),
     "run_shell": (run_shell, _schema("run_shell", "Run a permission-gated terminal/shell command inside the workspace (CIERI_PERMISSION_LEVEL: readonly | safe | full).",
                                      command="Shell command to execute inside the workspace")),
-    "generate_pdf": (generate_pdf, _schema("generate_pdf", "Generate a real PDF document inside the workspace from Markdown text or HTML/CSS.",
+    "write_file": (write_file, _schema("write_file", "Create a NEW file inside the workspace (use patch_file to change an existing file).",
+                                       path="Relative path of the new file inside the workspace",
+                                       content="Complete file content")),
+    "generate_pdf": (_media_generate_pdf, _schema("generate_pdf", "Generate a real PDF document inside the workspace from Markdown text or HTML/CSS.",
                                            output_path="Relative .pdf path inside the workspace",
                                            title="Document title",
                                            content="Markdown or HTML/CSS body content")),
-    "render_html_image": (render_html_image, _schema("render_html_image", "Render HTML/CSS/SVG/Canvas code into a crisp PNG image inside the workspace.",
+    "render_html_image": (_media_render_image, _schema("render_html_image", "Render HTML/CSS/SVG/Canvas code into a crisp PNG image inside the workspace.",
                                                      output_path="Relative .png path inside the workspace",
                                                      code="Complete HTML/CSS, SVG, or Canvas code",
                                                      width="Width in pixels (e.g. 1280)",
                                                      height="Height in pixels (e.g. 720)")),
-    "render_animation_or_video": (render_animation_or_video, _schema("render_animation_or_video", "Render an animated GIF clip or H.264 MP4 video from HTML/Canvas (optional window.renderFrame(t)) or Python draw_frame(t, width, height).",
+    "render_animation_or_video": (_media_render_animation, _schema("render_animation_or_video", "Render an animated GIF clip or H.264 MP4 video from HTML/Canvas (optional window.renderFrame(t)); a Python draw_frame(t, width, height) script needs permission level full.",
                                                                      output_path="Relative .gif or .mp4 path inside the workspace",
                                                                      code="HTML/Canvas animation or Python script defining draw_frame(t, width, height)",
                                                                      width="Width in pixels (e.g. 640)",
                                                                      height="Height in pixels (e.g. 360)",
                                                                      fps="Frames per second (e.g. 20)",
                                                                      duration_s="Duration in seconds (max 15)")),
-    "patch_file": (None, _schema("patch_file", "Atomically patch a file inside the workspace using smartenup unique start/end anchors (validates syntax & prevents truncation).",
+    "patch_file": (patch_file, _schema("patch_file", "Atomically patch a file inside the workspace using smartenup unique start/end anchors (validates syntax & prevents truncation).",
                                  path="Relative file path inside the workspace",
                                  start_anchor="Unique starting line(s) of the block to replace",
                                  end_anchor="Unique ending line(s) (include 1 line before closing brace)",
@@ -595,7 +764,6 @@ TOOLS = {
     "remember": (remember, _schema("remember", "Save a fact about the user to long-term memory when they ask you to remember it.",
                                    fact="The fact in the user's own words, e.g. I prefer short answers")),
 }
-TOOLS["patch_file"] = (patch_file, TOOLS["patch_file"][1])
 SCHEMAS = [schema for _, schema in TOOLS.values()]
 
 
