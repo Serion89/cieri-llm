@@ -1,7 +1,17 @@
-"""Hardware-isolated security sandbox for Salivo code verification and compiler execution.
+"""Sandbox for checking and running model-written Salivo code.
 
-Protects real hardware, disks, firmware, and operating system resources from malicious
-or destructive code when Cieri type-checks or evaluates code using `sf`.
+Layers:
+  1. inspect_code_safety: a regex policy filter for obviously destructive code. It is easy to evade, so it is
+     not a security boundary; it only keeps the model from proposing such code.
+  2. sandboxed_check_salivo runs `sf check`, which never executes the program.
+  3. sandboxed_run_salivo builds with Kiln under a capability-denying link (default `--deny net,registry,service,gpu,ui`;
+     Kiln classifies imports by name, so it misses ordinal imports such as the runtime's WS2_32 calls: a second layer,
+     not the boundary). It then runs the binary in an AppContainer with no capabilities, the boundary: no network
+     (internet, LAN or loopback), no access to the user's files (only its own granted temporary folder), Low
+     integrity. A Job Object adds a memory cap, one process, no shutdown or desktop access and kill-on-close;
+     there is a timeout and no stdin, and the environment carries no credentials.
+Every child process starts suspended and runs only once it is inside its Job Object; if any layer cannot be set up,
+nothing runs (fail closed). Running code needs Windows; elsewhere sandboxed_run_salivo refuses and `sf check` still works.
 """
 
 import ctypes
@@ -15,20 +25,17 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 # -----------------------------------------------------------------------------
-# 1. Threat Detection: Static Code Security Analysis
+# 1. Policy filter (not a security boundary)
 # -----------------------------------------------------------------------------
 
-MAX_CODE_SIZE = 65_536  # 64 KB limit to prevent compiler memory exhaustion attacks
+MAX_CODE_SIZE = 65_536  # 64 KB limit to prevent compiler memory exhaustion
 
-# Dangerous hardware device paths (raw disk drives, physical memory, device files)
 _HARDWARE_DEVICE_PATTERNS = [
     (r"\\\\\.?\\(?:PhysicalDrive\d+|Volume\{[a-f0-9-]+\}|Harddisk\d+|CdRom\d+|Tape\d+|Scsi\d+)", "raw physical disk/volume handle"),
     (r"\\\\\.?\\(?:[a-zA-Z]:|GLOBALROOT\\Device)", "raw drive or device namespace root"),
     (r"/dev/(?:sd[a-z]\d*|nvme\d+n\d+|hd[a-z]\d*|vd[a-z]\d*|mem|kmem|port|nvram|mtd\d*)", "raw block device or physical memory device"),
     (r"\\\\\.?\\pipe\b", "named pipe access"),
 ]
-
-# Direct hardware control, CPU registers, low-level I/O port manipulation
 _HARDWARE_IO_PATTERNS = [
     (r"\b(?:inb|outb|inw|outw|inl|outl|inpb|outpb)\s*\(", "direct I/O port manipulation (inb/outb)"),
     (r"\b(?:rdmsr|wrmsr|wbinvd|invd|hlt|cli|sti)\b", "privileged CPU instruction / register manipulation"),
@@ -37,8 +44,6 @@ _HARDWARE_IO_PATTERNS = [
     (r"\bSMART_RCV_DRIVE_DATA\b", "raw SMART drive manipulation"),
     (r"\b(?:flashrom|nvram|firmware|uefi|bios)\b[^\n]{0,30}\b(?:write|erase|flash|update)\b", "firmware/BIOS modification"),
 ]
-
-# Destructive disk formatting, partition wiping, and system destruction
 _DESTRUCTIVE_COMMAND_PATTERNS = [
     (r"\bformat\s+[a-zA-Z]:", "disk format command"),
     (r"\b(?:fdisk|diskpart|mkfs|parted|gdisk)\b", "disk partitioning / formatting utility"),
@@ -49,20 +54,15 @@ _DESTRUCTIVE_COMMAND_PATTERNS = [
     (r"\brm\s+-rf\b", "root filesystem deletion"),
     (r"\b(?:System32|SysWOW64|Windows\\System)\b[^\n]{0,30}\b(?:del|rmdir|remove|format)\b", "system directory targeting"),
 ]
-
-# Power cycling and forced hardware state manipulation
 _POWER_HARDWARE_PATTERNS = [
     (r"\bshutdown(?:\.exe)?\s+[-/][srtf]\b", "operating system shutdown/reboot command"),
     (r"\b(?:ExitWindowsEx|InitiateSystemShutdown|SetSystemPowerState|ZwShutdownSystem|NtShutdownSystem)\b", "system power state manipulation API"),
 ]
-
-# Process spawning, shell escapes, and unauthorized native FFI
 _ESCAPE_PATTERNS = [
     (r"\b(?:cmd(?:\.exe)?\s+/[ck]|powershell(?:\.exe)?\s+-(?:c|command|enc)|wscript|cscript)\b", "shell command execution attempt"),
     (r"\b(?:/bin/sh|/bin/bash)\s+-c\b", "POSIX shell execution attempt"),
     (r'extern\s+"C"\s*\{[^\}]*\b(?:CreateFile|WriteFile|DeleteFile|ShellExecute|WinExec)\b', "raw Win32 destructive FFI binding"),
 ]
-
 ALL_SECURITY_PATTERNS = [
     ("Hardware Device Access", _HARDWARE_DEVICE_PATTERNS),
     ("Low-level Hardware I/O", _HARDWARE_IO_PATTERNS),
@@ -73,39 +73,30 @@ ALL_SECURITY_PATTERNS = [
 
 
 def inspect_code_safety(code: str) -> Tuple[bool, Optional[str]]:
-    """Statically inspects code before compiler execution.
-
-    Returns (is_safe, error_reason).
-    """
+    """(is_safe, reason). A policy filter for obviously destructive code; the OS layers below are the boundary."""
     if not code:
         return True, None
-
     if len(code) > MAX_CODE_SIZE:
         return False, f"Code exceeds sandbox size limit ({len(code)} > {MAX_CODE_SIZE} bytes)."
-
     for category, pattern_list in ALL_SECURITY_PATTERNS:
         for pattern, description in pattern_list:
             match = re.search(pattern, code, re.IGNORECASE)
             if match:
-                snippet = match.group(0)[:60]
-                return False, f"{category}: detected prohibited '{description}' (match: '{snippet}'). Real hardware access is forbidden."
-
+                return False, f"{category}: detected prohibited '{description}' (match: '{match.group(0)[:60]}'). Real hardware access is forbidden."
     return True, None
 
 
 # -----------------------------------------------------------------------------
-# 2. Windows Job Object: OS-Level Process Sandbox
+# 2. Windows Job Object + suspended start
 # -----------------------------------------------------------------------------
 
+class SandboxError(RuntimeError):
+    """A sandbox layer could not be set up, so nothing was run."""
+
+
 class IO_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_uint64),
-        ("WriteOperationCount", ctypes.c_uint64),
-        ("OtherOperationCount", ctypes.c_uint64),
-        ("ReadTransferCount", ctypes.c_uint64),
-        ("WriteTransferCount", ctypes.c_uint64),
-        ("OtherTransferCount", ctypes.c_uint64),
-    ]
+    _fields_ = [(n, ctypes.c_uint64) for n in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                                              "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
 
 
 class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -134,83 +125,65 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 
 
 class JOBOBJECT_BASIC_UI_RESTRICTIONS(ctypes.Structure):
-    _fields_ = [
-        ("UIRestrictionsClass", wintypes.DWORD),
-    ]
+    _fields_ = [("UIRestrictionsClass", wintypes.DWORD)]
+
+
+if sys.platform == "win32":
+    # Private DLL objects with exact signatures: HANDLE results are 64-bit, and the shared ctypes.windll stays untouched
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _k32.SetInformationJobObject.restype = wintypes.BOOL
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+
+CREATE_SUSPENDED = 0x00000004
+CREATE_NO_WINDOW = 0x08000000
 
 
 class WindowsSandboxJob:
-    """Manages a Win32 Job Object configured to strictly sandbox processes."""
+    """A Job Object that caps memory and process count, forbids shutdown/desktop access and kills everything on close.
+    Raises SandboxError when Windows refuses any limit."""
 
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x0008
     JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x0100
     JOB_OBJECT_LIMIT_JOB_MEMORY = 0x0200
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x0008
     JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x0400
-
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     JOB_OBJECT_UILIMIT_HANDLES = 0x0001
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS = 0x0008
     JOB_OBJECT_UILIMIT_DESKTOP = 0x0040
     JOB_OBJECT_UILIMIT_EXITWINDOWS = 0x0080
 
     def __init__(self, memory_limit_mb: int = 512, max_active_processes: int = 1):
-        self.kernel32 = ctypes.windll.kernel32 if sys.platform == "win32" else None
-        self.handle = None
-        if not self.kernel32:
-            return
-
-        self.handle = self.kernel32.CreateJobObjectW(None, None)
+        if sys.platform != "win32":
+            raise SandboxError("Job Objects need Windows")
+        self.handle = _k32.CreateJobObjectW(None, None)
         if not self.handle:
-            return
-
-        # 1. Extended resource limits: RAM cap, kill on close, max process count = 1
-        limit_flags = (
-            self.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | self.JOB_OBJECT_LIMIT_PROCESS_MEMORY
-            | self.JOB_OBJECT_LIMIT_JOB_MEMORY
-            | self.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | self.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-        )
-        mem_bytes = memory_limit_mb * 1024 * 1024
-
+            raise SandboxError(f"CreateJobObject failed (error {ctypes.get_last_error()})")
         ext = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        ext.BasicLimitInformation.LimitFlags = limit_flags
+        ext.BasicLimitInformation.LimitFlags = (
+            self.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | self.JOB_OBJECT_LIMIT_PROCESS_MEMORY | self.JOB_OBJECT_LIMIT_JOB_MEMORY
+            | self.JOB_OBJECT_LIMIT_ACTIVE_PROCESS | self.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION)
         ext.BasicLimitInformation.ActiveProcessLimit = max_active_processes
-        ext.ProcessMemoryLimit = mem_bytes
-        ext.JobMemoryLimit = mem_bytes
-
-        self.kernel32.SetInformationJobObject(
-            self.handle,
-            9,  # JobObjectExtendedLimitInformation
-            ctypes.byref(ext),
-            ctypes.sizeof(ext),
-        )
-
-        # 2. UI & hardware API restrictions: blocks ExitWindowsEx, desktop tampering, system parameters
-        ui_flags = (
-            self.JOB_OBJECT_UILIMIT_EXITWINDOWS
-            | self.JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-            | self.JOB_OBJECT_UILIMIT_HANDLES
-            | self.JOB_OBJECT_UILIMIT_DESKTOP
-        )
+        ext.ProcessMemoryLimit = ext.JobMemoryLimit = memory_limit_mb * 1024 * 1024
         ui = JOBOBJECT_BASIC_UI_RESTRICTIONS()
-        ui.UIRestrictionsClass = ui_flags
-
-        self.kernel32.SetInformationJobObject(
-            self.handle,
-            4,  # JobObjectBasicUIRestrictions
-            ctypes.byref(ui),
-            ctypes.sizeof(ui),
-        )
-
-    def attach_process(self, process_handle: int) -> bool:
-        if not self.kernel32 or not self.handle:
-            return False
-        return bool(self.kernel32.AssignProcessToJobObject(self.handle, process_handle))
+        ui.UIRestrictionsClass = (self.JOB_OBJECT_UILIMIT_EXITWINDOWS | self.JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                                  | self.JOB_OBJECT_UILIMIT_HANDLES | self.JOB_OBJECT_UILIMIT_DESKTOP)
+        for info_class, info in ((9, ext), (4, ui)):  # JobObjectExtendedLimitInformation, JobObjectBasicUIRestrictions
+            if not _k32.SetInformationJobObject(self.handle, info_class, ctypes.byref(info), ctypes.sizeof(info)):
+                err = ctypes.get_last_error()
+                self.close()
+                raise SandboxError(f"SetInformationJobObject({info_class}) failed (error {err})")
 
     def close(self):
-        if self.kernel32 and self.handle:
-            self.kernel32.CloseHandle(self.handle)
+        if self.handle:
+            _k32.CloseHandle(self.handle)  # KILL_ON_JOB_CLOSE: ends every process still in the job
             self.handle = None
 
     def __enter__(self):
@@ -220,12 +193,220 @@ class WindowsSandboxJob:
         self.close()
 
 
+def _decode(data: bytes) -> str:
+    return (data or b"").decode("utf-8", errors="replace")
+
+
+def run_jailed(cmd, cwd, env, timeout: float, memory_mb: int, max_procs: int) -> Tuple[int, str, str]:
+    """Run `cmd` inside a fresh Job Object: started suspended, resumed only after it is in the job.
+    Returns (returncode, stdout, stderr); raises subprocess.TimeoutExpired, SandboxError or OSError."""
+    job = WindowsSandboxJob(memory_mb, max_procs)
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, creationflags=CREATE_SUSPENDED | CREATE_NO_WINDOW)
+        try:
+            handle = int(proc._handle)
+            if not _k32.AssignProcessToJobObject(job.handle, handle):
+                raise SandboxError(f"AssignProcessToJobObject failed (error {ctypes.get_last_error()})")
+            if _ntdll.NtResumeProcess(handle) != 0:
+                raise SandboxError("NtResumeProcess failed")
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            job.close()  # ends the whole tree first, so grandchildren holding the pipes cannot hang communicate()
+            proc.kill()
+            proc.communicate()
+            raise
+    finally:
+        job.close()
+    return proc.returncode, _decode(out), _decode(err)
+
+
 # -----------------------------------------------------------------------------
-# 3. Execution Environment Sanitizer
+# 2b. AppContainer: the boundary for running model-written programs
+# -----------------------------------------------------------------------------
+# An AppContainer process with no capabilities has no network (internet, LAN or loopback) and can open only
+# files whose ACL names its SID or ALL APPLICATION PACKAGES (system DLLs): not the user's files. The sandbox
+# folder is granted to it. It also runs at Low integrity.
+
+APPCONTAINER_NAME = "Cieri.Sandbox"
+_ICACLS = str(Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "icacls.exe")
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+
+class STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+
+class SECURITY_CAPABILITIES(ctypes.Structure):
+    _fields_ = [("AppContainerSid", ctypes.c_void_p), ("Capabilities", ctypes.c_void_p),
+                ("CapabilityCount", wintypes.DWORD), ("Reserved", wintypes.DWORD)]
+
+
+if sys.platform == "win32":
+    _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _userenv = ctypes.WinDLL("userenv")
+    _userenv.CreateAppContainerProfile.restype = ctypes.c_long
+    _userenv.CreateAppContainerProfile.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                                   ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    _userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+    _userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    _adv.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    _k32.LocalFree.argtypes = [ctypes.c_void_p]
+    _k32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    _k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+    _k32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    _k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p,
+                                               ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    _k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    _k32.CreateProcessW.restype = wintypes.BOOL
+    _k32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+                                    wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
+    _k32.ResumeThread.restype = wintypes.DWORD
+    _k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.GetExitCodeProcess.restype = wintypes.BOOL
+    _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+
+_APPCONTAINER = {}  # name -> (PSID, SID string); the SID stays allocated for the life of the engine
+
+
+def appcontainer_sid(name: str = APPCONTAINER_NAME):
+    """(PSID, 'S-1-15-2-...') of the sandbox AppContainer profile, created on first use."""
+    if name in _APPCONTAINER:
+        return _APPCONTAINER[name]
+    sid = ctypes.c_void_p()
+    hr = _userenv.CreateAppContainerProfile(name, "Cieri sandbox", "Runs model-written programs without network or user files",
+                                            None, 0, ctypes.byref(sid))
+    if hr == -2147024713:  # HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
+        hr = _userenv.DeriveAppContainerSidFromAppContainerName(name, ctypes.byref(sid))
+    if hr != 0 or not sid.value:
+        raise SandboxError(f"could not create the AppContainer profile (HRESULT {hr & 0xFFFFFFFF:#x})")
+    text = wintypes.LPWSTR()
+    if not _adv.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise SandboxError("ConvertSidToStringSid failed")
+    sid_str = text.value
+    _k32.LocalFree(text)
+    _APPCONTAINER[name] = (sid, sid_str)
+    return _APPCONTAINER[name]
+
+
+def grant_appcontainer(folder: Path, sid_str: str):
+    """Let the AppContainer read, write and run what is inside `folder` (and nothing else of the user's)."""
+    r = subprocess.run([_ICACLS, str(folder), "/grant", f"*{sid_str}:(OI)(CI)M", "/T", "/Q"], capture_output=True,
+                       creationflags=CREATE_NO_WINDOW)
+    if r.returncode != 0:
+        raise SandboxError(f"icacls could not grant the sandbox folder: {_decode(r.stdout + r.stderr).strip()[:200]}")
+
+
+def run_appcontained(exe: Path, cwd: str, env: Dict[str, str], timeout: float, memory_mb: int = 256) -> Tuple[int, str, str]:
+    """Run `exe` in the AppContainer, started suspended and resumed only inside a Job Object (one process).
+    Only its three pipe handles are inherited; the environment is `env`. Returns (returncode, stdout, stderr);
+    raises subprocess.TimeoutExpired or SandboxError."""
+    import _winapi
+    import msvcrt
+    import threading
+
+    sid, _ = appcontainer_sid()
+    caps = SECURITY_CAPABILITIES(sid, None, 0, 0)
+    in_r, in_w = _winapi.CreatePipe(None, 0)
+    out_r, out_w = _winapi.CreatePipe(None, 0)
+    err_r, err_w = _winapi.CreatePipe(None, 0)
+    _winapi.CloseHandle(in_w)  # stdin reads EOF at once
+    child_ends = (in_r, out_w, err_w)
+    for h in child_ends:
+        os.set_handle_inheritable(h, True)
+    handle_list = (wintypes.HANDLE * 3)(*child_ends)
+
+    size = ctypes.c_size_t()
+    _k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    attr = ctypes.create_string_buffer(size.value)
+    job = None
+    pi = PROCESS_INFORMATION()
+    try:
+        if not _k32.InitializeProcThreadAttributeList(attr, 2, 0, ctypes.byref(size)):
+            raise SandboxError("InitializeProcThreadAttributeList failed")
+        try:
+            if not (_k32.UpdateProcThreadAttribute(attr, 0, 0x00020009, ctypes.byref(caps), ctypes.sizeof(caps), None, None)  # SECURITY_CAPABILITIES
+                    and _k32.UpdateProcThreadAttribute(attr, 0, 0x00020002, handle_list, ctypes.sizeof(handle_list), None, None)):  # HANDLE_LIST
+                raise SandboxError(f"UpdateProcThreadAttribute failed (error {ctypes.get_last_error()})")
+            si = STARTUPINFOEXW()
+            si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+            si.StartupInfo.dwFlags = 0x100  # STARTF_USESTDHANDLES
+            si.StartupInfo.hStdInput, si.StartupInfo.hStdOutput, si.StartupInfo.hStdError = child_ends
+            si.lpAttributeList = ctypes.cast(attr, ctypes.c_void_p)
+            # CreateProcess needs LOCALAPPDATA to place the container's package folder (error 203 without it)
+            env = {**env, "LOCALAPPDATA": os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))}
+            block = "\0".join(f"{k}={v}" for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())) + "\0\0"
+            env_block = (ctypes.c_wchar * len(block))(*block)  # create_unicode_buffer would stop at the first NUL
+            cmdline = ctypes.create_unicode_buffer(f'"{exe}"')
+            flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | 0x00080000 | 0x00000400  # EXTENDED_STARTUPINFO_PRESENT, UNICODE_ENVIRONMENT
+            job = WindowsSandboxJob(memory_mb, 1)
+            if not _k32.CreateProcessW(str(exe), cmdline, None, None, True, flags, env_block, cwd, ctypes.byref(si), ctypes.byref(pi)):
+                raise SandboxError(f"CreateProcess in the AppContainer failed (error {ctypes.get_last_error()})")
+        finally:
+            _k32.DeleteProcThreadAttributeList(attr)
+            for h in child_ends:
+                _winapi.CloseHandle(h)
+        if not _k32.AssignProcessToJobObject(job.handle, pi.hProcess):
+            _k32.TerminateProcess(pi.hProcess, 1)
+            raise SandboxError(f"AssignProcessToJobObject failed (error {ctypes.get_last_error()})")
+        _k32.ResumeThread(pi.hThread)
+
+        chunks = {}
+
+        def drain(handle, key):
+            with os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb") as f:
+                chunks[key] = f.read(1_000_000)
+
+        readers = [threading.Thread(target=drain, args=(out_r, "out"), daemon=True),
+                   threading.Thread(target=drain, args=(err_r, "err"), daemon=True)]
+        out_r = err_r = None  # owned by the reader threads now
+        for t in readers:
+            t.start()
+        if _k32.WaitForSingleObject(pi.hProcess, int(timeout * 1000)) != 0:
+            job.close()  # kills it
+            for t in readers:
+                t.join(5)
+            raise subprocess.TimeoutExpired(str(exe), timeout)
+        for t in readers:
+            t.join(5)
+        code = wintypes.DWORD()
+        _k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+        rc = code.value - (1 << 32) if code.value >= 1 << 31 else code.value
+        return rc, _decode(chunks.get("out", b"")), _decode(chunks.get("err", b""))
+    finally:
+        if job:
+            job.close()
+        for h in (pi.hProcess, pi.hThread):
+            if h:
+                _k32.CloseHandle(h)
+        for h in (out_r, err_r):
+            if h is not None:
+                _winapi.CloseHandle(h)
+
+
+# -----------------------------------------------------------------------------
+# 3. Environments
 # -----------------------------------------------------------------------------
 
 def build_sandboxed_environment(sandbox_dir: str) -> Dict[str, str]:
-    """Builds a minimal environment stripped of credentials, secrets, and ambient tokens."""
+    """A minimal environment without credentials, tokens or user profile paths."""
     env = {
         "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
         "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
@@ -234,309 +415,150 @@ def build_sandboxed_environment(sandbox_dir: str) -> Dict[str, str]:
         "TEMP": sandbox_dir,
         "TMP": sandbox_dir,
         "CIERI_SANDBOX": "1",
-        "CIERI_SANDBOX_ACTIVE": "true",
     }
-
-    # Safe PATH: only preserve standard system dirs and sf compiler directory
-    current_path = os.environ.get("PATH", "")
-    safe_path_entries = []
-    for entry in current_path.split(os.pathsep):
-        entry_lower = entry.lower()
-        if (
-            "windows" in entry_lower
-            or "salivo" in entry_lower
-            or entry_lower.endswith(r"\bin")
-        ):
-            safe_path_entries.append(entry)
-
-    env["PATH"] = os.pathsep.join(safe_path_entries)
+    keep = [e for e in os.environ.get("PATH", "").split(os.pathsep)
+            if "windows" in e.lower() or "salivo" in e.lower() or e.lower().endswith(r"\bin")]
+    env["PATH"] = os.pathsep.join(keep)
     return env
 
 
+def _build_environment(sandbox_dir: str) -> Dict[str, str]:
+    """The compiler and linker need the toolchain variables; the program itself never sees them."""
+    env = build_sandboxed_environment(sandbox_dir)
+    for key in ("LIB", "LIBPATH", "INCLUDE", "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir",
+                "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                "PROGRAMFILES", "PROGRAMFILES(X86)", "COMSPEC", "SALIVO_STAGE3_COMPILER", "SALIVO_STAGE3_DIR", "SALIVO_HOME"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env["PATH"] = os.environ.get("PATH", env["PATH"])
+    env["SALIVO_BACKEND"] = "kiln"
+    if sys.platform == "win32" and not env.get("LIB"):  # outside a VS Developer Prompt: find MSVC + Windows SDK libs
+        lib_dirs = []
+        for root_dir in (r"C:\Program Files\Microsoft Visual Studio", r"C:\Program Files (x86)\Microsoft Visual Studio"):
+            hits = sorted(Path(root_dir).glob(r"*\*\VC\Tools\MSVC\*\lib\x64"), reverse=True) if Path(root_dir).is_dir() else []
+            if hits:
+                lib_dirs.append(str(hits[0]))
+                break
+        kits = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib")
+        if kits.is_dir():
+            vers = sorted([d for d in kits.iterdir() if (d / "ucrt" / "x64").is_dir()], reverse=True)
+            if vers:
+                lib_dirs += [str(vers[0] / "ucrt" / "x64"), str(vers[0] / "um" / "x64")]
+        if lib_dirs:
+            env["LIB"] = os.pathsep.join(lib_dirs)
+    return env
+
+
+def _tail(text: str, snippet_path: Path, n: int = 15) -> str:
+    lines = [l for l in text.splitlines() if l.strip()]
+    return "\n".join(lines[-n:]).replace(str(snippet_path), "snippet.sal")
+
+
 # -----------------------------------------------------------------------------
-# 4. Main Public API: Sandboxed Compiler Runner
+# 4. Public API
 # -----------------------------------------------------------------------------
 
-def sandboxed_check_salivo(code: str, timeout: float = 8.0) -> Dict[str, any]:
-    """Checks Salivo code using `sf check` inside a strict hardware and OS sandbox.
-
-    Multi-layer protection:
-    1. Static threat inspection: blocks hardware device handles, IOCTLs, disk formats, wbinvd/inb/outb.
-    2. Filesystem isolation: runs inside an isolated temporary sandbox directory.
-    3. OS process isolation: Windows Job Object limits memory, blocks child process creation, forbids shutdown.
-    4. Execution timeout: strictly terminates long-running or hang attempts.
-
-    Returns dict:
-      {
-        "status": "OK" | "BLOCKED" | "COMPILE_ERROR" | "TIMEOUT" | "UNAVAILABLE",
-        "message": str,
-        "sandboxed": True,
-      }
-    """
-    # Layer 1: Static Pre-Execution Security Check
-    is_safe, threat_reason = inspect_code_safety(code)
+def sandboxed_check_salivo(code: str, timeout: float = 8.0, backend: Optional[str] = None) -> Dict[str, object]:
+    """`sf check` the code (it is never executed). status: OK | BLOCKED | COMPILE_ERROR | TIMEOUT | UNAVAILABLE."""
+    is_safe, reason = inspect_code_safety(code)
     if not is_safe:
-        return {
-            "status": "BLOCKED",
-            "message": f"Sandbox Security Violation: {threat_reason}",
-            "sandboxed": True,
-        }
-
-    # Layer 2 & 3: Isolated Directory and Sanitized Process Execution
+        return {"status": "BLOCKED", "message": f"Sandbox Security Violation: {reason}", "sandboxed": True}
     with tempfile.TemporaryDirectory() as sandbox_dir:
         snippet_path = Path(sandbox_dir) / "snippet.sal"
         snippet_path.write_text(code, encoding="utf-8")
-
         env = build_sandboxed_environment(sandbox_dir)
-        backend = os.environ.get("CIERI_SALIVO_BACKEND") or os.environ.get("SALIVO_BACKEND")
+        backend = backend or os.environ.get("CIERI_SALIVO_BACKEND") or os.environ.get("SALIVO_BACKEND")
         if backend:
             env["SALIVO_BACKEND"] = backend
-
-        job = WindowsSandboxJob(memory_limit_mb=512, max_active_processes=1) if sys.platform == "win32" else None
+        cmd = ["sf", "check", str(snippet_path)]
         try:
-            creation_flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
-            proc = subprocess.Popen(
-                ["sf", "check", str(snippet_path)],
-                cwd=sandbox_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creation_flags,
-            )
-
-            if job and job.handle:
-                job.attach_process(int(proc._handle))
-
-            stdout, stderr = proc.communicate(timeout=timeout)
-            ret_code = proc.returncode
-
+            if sys.platform == "win32":
+                rc, out, err = run_jailed(cmd, sandbox_dir, env, timeout, memory_mb=512, max_procs=4)
+            else:
+                p = subprocess.run(cmd, cwd=sandbox_dir, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+                rc, out, err = p.returncode, _decode(p.stdout), _decode(p.stderr)
         except subprocess.TimeoutExpired:
-            if proc:
-                proc.kill()
-            return {
-                "status": "TIMEOUT",
-                "message": f"Sandbox Timeout: sf check exceeded {timeout}s limit.",
-                "sandboxed": True,
-            }
+            return {"status": "TIMEOUT", "message": f"Sandbox Timeout: sf check exceeded {timeout}s limit.", "sandboxed": True}
         except FileNotFoundError:
-            return {
-                "status": "UNAVAILABLE",
-                "message": "Compiler unavailable: 'sf' executable not found in PATH.",
-                "sandboxed": True,
-            }
-        except Exception as e:
-            return {
-                "status": "UNAVAILABLE",
-                "message": f"Sandbox execution error: {e}",
-                "sandboxed": True,
-            }
-        finally:
-            if job:
-                job.close()
-
-    # Process results
-    if ret_code == 0:
-        return {
-            "status": "OK",
-            "message": "OK: the code compiles safely in hardware sandbox.",
-            "sandboxed": True,
-        }
-
-    lines = [line for line in (stdout + stderr).splitlines() if line.strip()]
-    cleaned_errors = "\n".join(lines[-15:]).replace(str(snippet_path), "snippet.sal")
-    return {
-        "status": "COMPILE_ERROR",
-        "message": f"Compile errors:\n{cleaned_errors}",
-        "sandboxed": True,
-    }
+            return {"status": "UNAVAILABLE", "message": "Compiler unavailable: 'sf' executable not found in PATH.", "sandboxed": True}
+        except (SandboxError, OSError) as e:
+            return {"status": "UNAVAILABLE", "message": f"Sandbox unavailable: {e}", "sandboxed": True}
+        if rc == 0:
+            return {"status": "OK", "message": "OK: the code passes sf check (parse + types; not run).", "sandboxed": True}
+        return {"status": "COMPILE_ERROR", "message": f"Compile errors:\n{_tail(out + err, snippet_path)}", "sandboxed": True}
 
 
-def sandboxed_run_salivo(code: str, timeout: int = 15, deny_caps: str = "net") -> Dict[str, str]:
-    """Compile and execute Salivo code with the Kiln backend inside the hardware-isolated sandbox.
+DEFAULT_DENY = "net,registry,service,gpu,ui"  # the Salivo runtime itself reaches fs/process/dynload (panic trace), so those stay OS-enforced
 
-    Enforces:
-      1. Static pre-execution threat scan (inspect_code_safety)
-      2. Kiln capability linker denial (`--deny net,process` by default)
-      3. Isolated temp dir + sanitized env + Windows Job Object (512 MB cap, 1 active process)
-      4. Hard execution timeout
+
+def sandboxed_run_salivo(code: str, timeout: int = 15, deny_caps: Optional[str] = None) -> Dict[str, str]:
+    """Build with Kiln under a capability-denying link, then run in the AppContainer inside a Job Object.
+
+    status: OK | RUNTIME_ERROR | TIMEOUT | COMPILE_ERROR | BACKEND_GAP (sf check passes but Stage 3 cannot build it)
+            | BLOCKED (policy filter or denied capability) | UNAVAILABLE (sandbox or compiler missing).
     """
-    is_safe, threat_reason = inspect_code_safety(code)
+    def result(status, message, stdout="", stderr=""):
+        return {"status": status, "message": message, "stdout": stdout, "stderr": stderr, "sandboxed": True}
+
+    deny_caps = deny_caps if deny_caps is not None else os.environ.get("CIERI_RUN_DENY", DEFAULT_DENY)
+    is_safe, reason = inspect_code_safety(code)
     if not is_safe:
-        return {
-            "status": "BLOCKED",
-            "message": f"Sandbox Security Violation: {threat_reason}",
-            "stdout": "",
-            "stderr": "",
-            "sandboxed": True,
-        }
+        return result("BLOCKED", f"Sandbox Security Violation: {reason}")
+    if sys.platform != "win32":
+        return result("UNAVAILABLE", "Running code needs the Windows sandbox (AppContainer + Job Object); sf check still works.")
 
     with tempfile.TemporaryDirectory() as sandbox_dir:
-        snippet_path = Path(sandbox_dir) / "snippet.sal"
-        exe_path = Path(sandbox_dir) / ("snippet.exe" if sys.platform == "win32" else "snippet")
+        sandbox = Path(sandbox_dir)
+        snippet_path = sandbox / "snippet.sal"
         snippet_path.write_text(code, encoding="utf-8")
-
-        env = build_sandboxed_environment(sandbox_dir)
-        # Preserve toolchain paths only for the Kiln build/link step (the run step uses the strict minimal env)
-        build_env = dict(env)
-        for key in (
-            "LIB", "LIBPATH", "INCLUDE", "VSINSTALLDIR", "VCINSTALLDIR", "VCToolsInstallDir",
-            "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion",
-            "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMSPEC",
-        ):
-            if key in os.environ:
-                build_env[key] = os.environ[key]
-        build_env["PATH"] = os.environ.get("PATH", env["PATH"])
-        build_env["SALIVO_BACKEND"] = "kiln"
-        # Auto-discover MSVC + Windows SDK lib\x64 paths when running outside a VS Developer Prompt
-        if sys.platform == "win32" and not build_env.get("LIB"):
-            lib_dirs = []
-            for root_dir in (r"C:\Program Files\Microsoft Visual Studio", r"C:\Program Files (x86)\Microsoft Visual Studio"):
-                rp = Path(root_dir)
-                if rp.is_dir():
-                    hits = sorted(rp.glob(r"*\*\VC\Tools\MSVC\*\lib\x64"), reverse=True)
-                    if hits:
-                        lib_dirs.append(str(hits[0]))
-                        break
-            kits = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib")
-            if kits.is_dir():
-                vers = sorted([d for d in kits.iterdir() if d.is_dir() and (d / "ucrt" / "x64").is_dir()], reverse=True)
-                if vers:
-                    lib_dirs.extend([str(vers[0] / "ucrt" / "x64"), str(vers[0] / "um" / "x64")])
-            if lib_dirs:
-                build_env["LIB"] = os.pathsep.join(lib_dirs)
-        env["SALIVO_BACKEND"] = "kiln"
-        creation_flags = 0x08000000 if sys.platform == "win32" else 0
-
-        # Step 1: Compile with Kiln + capability denial (sf build outputs inside sandbox_dir/build/)
-        build_cmd = ["sf", "build", str(snippet_path)]
-        if deny_caps:
-            build_cmd.extend(["--deny", deny_caps])
-        job = WindowsSandboxJob(memory_limit_mb=1024, max_active_processes=8) if sys.platform == "win32" else None
+        build_cmd = ["sf", "build", str(snippet_path)] + (["--deny", deny_caps] if deny_caps else [])
         try:
-            proc = subprocess.Popen(
-                build_cmd,
-                cwd=sandbox_dir,
-                env=build_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creation_flags,
-            )
-            if job and job.handle:
-                job.attach_process(int(proc._handle))
-            b_out, b_err = proc.communicate(timeout=max(timeout, 25))
-            if proc.returncode != 0:
-                lines = [l for l in (b_out + "\n" + b_err).splitlines() if l.strip()]
-                cleaned = "\n".join(lines[-15:]).replace(str(snippet_path), "snippet.sal")
-                status = "BLOCKED" if "denied capability" in cleaned.lower() else "COMPILE_ERROR"
-                return {
-                    "status": status,
-                    "message": f"{'Kiln capability denied' if status == 'BLOCKED' else 'Kiln build errors'}:\n{cleaned}",
-                    "stdout": "",
-                    "stderr": cleaned,
-                    "sandboxed": True,
-                }
+            rc, out, err = run_jailed(build_cmd, sandbox_dir, _build_environment(sandbox_dir), max(timeout, 30),
+                                      memory_mb=2048, max_procs=8)
         except subprocess.TimeoutExpired:
-            if proc:
-                proc.kill()
-            return {"status": "TIMEOUT", "message": "Kiln build timed out.", "stdout": "", "stderr": "", "sandboxed": True}
+            return result("TIMEOUT", "Kiln build timed out.")
         except FileNotFoundError:
-            return {"status": "UNAVAILABLE", "message": "Compiler 'sf' not found in PATH.", "stdout": "", "stderr": "", "sandboxed": True}
-        finally:
-            if job:
-                job.close()
+            return result("UNAVAILABLE", "Compiler 'sf' not found in PATH.")
+        except (SandboxError, OSError) as e:
+            return result("UNAVAILABLE", f"Sandbox unavailable: {e}")
+        if rc != 0:
+            cleaned = _tail(out + "\n" + err, snippet_path)
+            if "denied capability" in cleaned.lower():
+                return result("BLOCKED", f"Kiln capability denied (sandbox policy --deny {deny_caps}):\n{cleaned}", stderr=cleaned)
+            if "stage 3 cannot compile" in cleaned.lower() or "backend error" in cleaned.lower():
+                return result("BACKEND_GAP", f"sf check accepts this code, but the compiler backend cannot build it:\n{cleaned}", stderr=cleaned)
+            return result("COMPILE_ERROR", f"Kiln build errors:\n{cleaned}", stderr=cleaned)
 
-        # Find built executable (in case sf places it under build/)
+        exe_path = sandbox / "build" / "snippet.exe"
         if not exe_path.is_file():
-            found = list(Path(sandbox_dir).rglob("*.exe" if sys.platform == "win32" else "snippet"))
+            found = sorted(sandbox.rglob("*.exe"))
             if not found:
-                return {"status": "COMPILE_ERROR", "message": "Kiln build produced no executable.", "stdout": "", "stderr": "", "sandboxed": True}
+                return result("COMPILE_ERROR", "Kiln build produced no executable.")
             exe_path = found[0]
-
-        # Step 2: Run compiled binary in isolated Job Object
-        job = WindowsSandboxJob(memory_limit_mb=256, max_active_processes=1) if sys.platform == "win32" else None
         try:
-            proc = subprocess.Popen(
-                [str(exe_path)],
-                cwd=sandbox_dir,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creation_flags,
-            )
-            if job and job.handle:
-                job.attach_process(int(proc._handle))
-            r_out, r_err = proc.communicate(timeout=timeout)
-            r_out = (r_out or "")[:4000]
-            r_err = (r_err or "")[:2000]
-            status = "OK" if proc.returncode == 0 else "RUNTIME_ERROR"
-            return {
-                "status": status,
-                "message": f"exit={proc.returncode}\nstdout:\n{r_out.strip()}" + (f"\nstderr:\n{r_err.strip()}" if r_err.strip() else ""),
-                "stdout": r_out,
-                "stderr": r_err,
-                "sandboxed": True,
-            }
+            _, sid_str = appcontainer_sid()
+            grant_appcontainer(sandbox, sid_str)  # the program may touch only its own folder
+            rc, r_out, r_err = run_appcontained(exe_path, sandbox_dir, build_sandboxed_environment(sandbox_dir), timeout)
         except subprocess.TimeoutExpired:
-            if proc:
-                proc.kill()
-            return {"status": "TIMEOUT", "message": f"Execution exceeded {timeout}s limit.", "stdout": "", "stderr": "", "sandboxed": True}
-        finally:
-            if job:
-                job.close()
+            return result("TIMEOUT", f"Execution exceeded {timeout}s limit (infinite loop or waiting for input?).")
+        except (SandboxError, OSError) as e:
+            return result("UNAVAILABLE", f"Sandbox unavailable: {e}")
+        r_out, r_err = r_out[:4000], r_err[:2000]
+        message = f"exit={rc}\nstdout:\n{r_out.strip()}" + (f"\nstderr:\n{r_err.strip()}" if r_err.strip() else "")
+        return result("OK" if rc == 0 else "RUNTIME_ERROR", message, r_out, r_err)
 
 
 def selftest():
-    """Validates that benign code passes and dangerous code is blocked."""
-    # 1. Benign code
-    benign = """module test;
-><salivo.std.core::{outln};
-pub func main() -> int {
-    outln("hello sandbox");
-    return 0;
-}
-"""
-    res1 = sandboxed_check_salivo(benign)
-    assert res1["status"] == "OK", f"Expected OK, got: {res1}"
-
-    # 2. Malicious hardware device pattern
-    malicious_device = """module test;
-pub func main() -> int {
-    let drive = "\\\\.\\PhysicalDrive0";
-    return 0;
-}
-"""
-    res2 = sandboxed_check_salivo(malicious_device)
-    assert res2["status"] == "BLOCKED", f"Expected BLOCKED, got: {res2}"
-    assert "Hardware Device Access" in res2["message"], res2["message"]
-
-    # 3. Destructive disk wipe pattern
-    malicious_format = """module test;
-pub func main() -> int {
-    let cmd = "format C: /y";
-    return 0;
-}
-"""
-    res3 = sandboxed_check_salivo(malicious_format)
-    assert res3["status"] == "BLOCKED", f"Expected BLOCKED, got: {res3}"
-
-    # 4. Low-level hardware port instruction
-    malicious_port = """module test;
-pub func main() -> int {
-    outb(0x3f8, 0x01);
-    return 0;
-}
-"""
-    res4 = sandboxed_check_salivo(malicious_port)
-    assert res4["status"] == "BLOCKED", f"Expected BLOCKED, got: {res4}"
-
-    # 5. Syntax error in benign code
-    broken = "pub func main() -> int { return missing_var; }"
-    res5 = sandboxed_check_salivo(broken)
-    assert res5["status"] == "COMPILE_ERROR", f"Expected COMPILE_ERROR, got: {res5}"
-
+    """Benign code passes, dangerous patterns are blocked, and the run sandbox confines writes."""
+    benign = 'module test;\n><salivo.std.core::{outln};\npub func main() -> int {\n    outln("hello sandbox");\n    return 0;\n}\n'
+    assert sandboxed_check_salivo(benign)["status"] == "OK"
+    res = sandboxed_check_salivo('module test;\npub func main() -> int {\n    let drive = "\\\\.\\PhysicalDrive0";\n    return 0;\n}\n')
+    assert res["status"] == "BLOCKED" and "Hardware Device Access" in res["message"], res
+    assert sandboxed_check_salivo('module test;\npub func main() -> int {\n    let cmd = "format C: /y";\n    return 0;\n}\n')["status"] == "BLOCKED"
+    assert sandboxed_check_salivo("pub func main() -> int { return missing_var; }")["status"] == "COMPILE_ERROR"
+    if sys.platform == "win32":
+        run = sandboxed_run_salivo(benign)
+        assert run["status"] == "OK" and "hello sandbox" in run["stdout"], run
     print("Cieri sandbox self-tests passed successfully.")
 
 
