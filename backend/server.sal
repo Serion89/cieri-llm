@@ -120,7 +120,7 @@ pub func extractBody(client: TcpStream, req: string) -> string {
 // Send standard HTTP response
 pub func sendResponse(client: TcpStream, statusCode: string, contentType: string, body: string) {
     let body_len = body:len:str;
-    let header = $"HTTP/1.1 {statusCode}\r\nContent-Type: {contentType}\r\nContent-Length: {body_len}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
+    let header = $"HTTP/1.1 {statusCode}\r\nContent-Type: {contentType}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n";
     tcpsendstr(client, header);
     sendLarge(client, body);
     shutdown(client);
@@ -139,12 +139,43 @@ pub func sendBinaryFile(client: TcpStream, filePath: string, contentType: string
     close(f);
 
     let sizeStr = size:str;
-    let header = $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {sizeStr}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    let header = $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {sizeStr}\r\nConnection: close\r\n\r\n";
     tcpsendstr(client, header);
     tcpsendbuf(client, buf, n);
     deallocate(buf, size, 8);
     shutdown(client);
     return true;
+}
+
+// True when the request comes from this server's own pages: the Host header names the loopback address
+// (a rebound DNS name such as evil.example fails) and any Origin header is a loopback origin (another site fails).
+pub func localRequest(req: string) -> bool {
+    let s = lower(fromCString(req));
+    let host = headerValue(s, "host");
+    if (find(host, fromCString("127.0.0.1:")) != 0 && find(host, fromCString("localhost:")) != 0) {
+        return false;
+    }
+    let o = find(s, fromCString("\r\norigin:"));
+    if (o < 0) {
+        return true;
+    }
+    let origin = headerValue(s, "origin");
+    return find(origin, fromCString("http://127.0.0.1:")) == 0 || find(origin, fromCString("http://localhost:")) == 0;
+}
+
+// The value of header `name` (lowercase request), without surrounding spaces; empty when missing
+pub func headerValue(s: string, name: string) -> string {
+    let key = $"\r\n{name}:";
+    let idx = find(s, fromCString(key));
+    if (idx < 0) {
+        return "";
+    }
+    let rest = fromCString(slicetocstring(slice(s, idx + key:len, s.len)));
+    let mut end = find(rest, fromCString("\r\n"));
+    if (end < 0) {
+        end = rest.len;
+    }
+    return trim(slicetocstring(slice(rest, 0, end)));
 }
 
 // Handle client request
@@ -163,10 +194,15 @@ pub func handleClient(client: TcpStream) {
 
     let reqStr = fromCString(req);
 
-    // 1. CORS Preflight
+    // 0. Only this server's own pages may use it: no other website (Origin) and no rebound DNS name (Host)
+    if (!localRequest(req)) {
+        sendResponse(client, "403 Forbidden", "text/plain", "Requests from other origins are refused.");
+        return;
+    }
+
+    // 1. Preflight: the UI is same-origin, so no cross-origin access is granted
     if (find(reqStr, fromCString("OPTIONS ")) == 0) {
-        let corsHeader = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
-        tcpsendstr(client, corsHeader);
+        tcpsendstr(client, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
         shutdown(client);
         return;
     }
@@ -267,7 +303,7 @@ pub func handleClient(client: TcpStream) {
         close(f);
 
         let sizeStr = size:str;
-        let header = $"HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Length: {sizeStr}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let header = $"HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Length: {sizeStr}\r\nConnection: close\r\n\r\n";
         tcpsendstr(client, header);
         tcpsendbuf(client, buf, n);
         deallocate(buf, size, 8);
