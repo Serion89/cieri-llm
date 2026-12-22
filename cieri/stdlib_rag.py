@@ -71,21 +71,91 @@ def build_index(std_dir: Path = STD_DIR, index_path: Path = INDEX_PATH) -> dict:
             "symbols": sorted(seen_t | seen_f),
         }
 
-    data = {"std_dir": str(std_dir), "count": len(modules), "modules": modules}
+    data = {"std_dir": str(std_dir), "mtime": _std_mtime(std_dir), "count": len(modules), "modules": modules}
     index_path.parent.mkdir(parents=True, exist_ok=True)
     index_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return data
 
 
+def _std_mtime(std_dir: Path = STD_DIR) -> float:
+    return max((f.stat().st_mtime for f in std_dir.glob("*.sal")), default=0.0)
+
+
+_CACHE: dict = {}
+
+
 def load_index(force_rebuild: bool = False) -> dict:
+    """The index, rebuilt whenever a std/*.sal file is newer than it (stdlib edits show up without a restart)."""
+    newest = _std_mtime()
+    if not force_rebuild and _CACHE.get("mtime") == newest:
+        return _CACHE["data"]
+    data = None
     if not force_rebuild and INDEX_PATH.is_file():
         try:
             data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
-            if data.get("modules"):
-                return data
+            if not data.get("modules") or data.get("std_dir") != str(STD_DIR) or data.get("mtime", 0) < newest:
+                data = None
         except Exception:
-            pass
-    return build_index()
+            data = None
+    data = data or build_index()
+    _CACHE.update(mtime=newest, data=data)
+    return data
+
+
+# Compiler built-ins that salivo.std.core exports without a `pub func` in core.sal
+_BUILTINS = {"outln": "salivo.std.core", "out": "salivo.std.core"}
+
+
+def _camel_first(name: str):
+    return (not any(c.isupper() for c in name), name)
+
+
+def _norm(name: str) -> str:
+    return name.replace("_", "").lower()
+
+
+def suggest_fixes(error_text: str) -> list[str]:
+    """Repair hints for compiler errors, from the real stdlib exports: where an unknown symbol lives,
+    or the closest real name (`vec_new` -> `vecNew`)."""
+    import difflib
+
+    modules = load_index().get("modules", {})
+    owners: dict[str, list[str]] = {name: [mod] for name, mod in _BUILTINS.items()}
+    for info in modules.values():
+        for sym in info["symbols"]:
+            owners.setdefault(sym, []).append(info["module"])
+    by_norm = {}
+    for sym in sorted(owners, key=_camel_first):  # camelCase is the canonical spelling of an alias pair
+        by_norm.setdefault(_norm(sym), sym)
+
+    def closest(name, pool):
+        pool = sorted(pool if pool is not None else owners, key=_camel_first)
+        exact = next((s for s in pool if _norm(s) == _norm(name)), None)
+        if exact and exact != name:
+            return [exact]
+        near = difflib.get_close_matches(name, pool, n=4, cutoff=0.75)
+        return list(dict.fromkeys(by_norm.get(_norm(n), n) for n in near))[:3]
+
+    hints = []
+    for mod, name in re.findall(r"Module '(salivo\.std\.\w+)' has no symbol '(\w+)'", error_text):
+        if name in owners:
+            hints.append(f"`{name}` is exported by {', '.join(owners[name][:2])}, not {mod}: import it from there.")
+            continue
+        info = modules.get(mod.rsplit(".", 1)[-1])
+        near = closest(name, info["symbols"]) if info else []
+        near = near or closest(name, None)
+        if near:
+            hints.append(f"{mod} has no `{name}`; did you mean " + " or ".join(f"`{n}` ({owners[n][0]})" for n in near) + "?")
+    for name in dict.fromkeys(re.findall(r"Undeclared (?:variable|function|identifier) '(\w+)'", error_text)):
+        if name in owners:
+            hints.append(f"`{name}` is not imported: add it to `><{owners[name][0]}::{{...}};`.")
+            continue
+        near = closest(name, None)
+        if near:
+            hints.append(f"`{name}` does not exist; did you mean " + " or ".join(f"`{n}` ({owners[n][0]})" for n in near) + "?")
+    for name in dict.fromkeys(re.findall(r"cannot determine storage type for binding '(\w+)'", error_text)):
+        hints.append(f"Give `{name}` an explicit type where it is declared, e.g. `let {name}: int = get(v, i);`.")
+    return hints
 
 
 STOP_WORDS = {

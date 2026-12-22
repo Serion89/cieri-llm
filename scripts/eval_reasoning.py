@@ -38,7 +38,8 @@ def extract_think(text: str) -> str:
 
 
 def extract_salivo_code(answer: str) -> str:
-    for block in SALIVO_BLOCK_RE.findall(answer):
+    # The LAST complete program: when the harness auto-fixes or repairs code, the verified version comes after the draft
+    for block in reversed(SALIVO_BLOCK_RE.findall(answer)):
         if "func " in block and ("><" in block or "module " in block):
             return block.strip()
     m = SALIVO_BLOCK_RE.search(answer)

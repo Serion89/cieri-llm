@@ -1,8 +1,14 @@
-"""Cieri neural engine: the fine-tuned Cieri-1.5B weights as a Q6_K GGUF on llama.cpp (GPU), port 4242.
+"""Cieri neural engine on llama.cpp (GPU), port 4242: Qwen2.5-Coder-7B IQ4_XS + the Salivo LoRA when present,
+else the fine-tuned Cieri-1.5B GGUF.
 
 Protocol: the client sends one line, either JSON {"messages": [...], "think": bool, "web": bool, "research": bool}
 or plain text (CLI clients), or "STATUS". The reply streams back as raw UTF-8 text and the connection closes
-when it is done. Closing the connection early (the Stop button) halts generation.
+when it is done. Closing the connection early (the Stop button) halts generation. HTTP requests are refused,
+so a web page cannot drive the engine directly.
+
+Salivo code the user asked for is verified, not just generated: sf check, then (for a program with main) a
+Kiln build and a sandboxed run (cieri/sandbox.py). Compiler and runtime failures go back to the model with
+stdlib-aware hints for up to MAX_SALIVO_FIXES repair rounds.
 """
 import json
 import os
@@ -36,6 +42,8 @@ MAX_SALIVO_FIXES = 3                           # up to 3 compiler-in-the-loop re
 BEST_OF_N = max(1, int(os.environ.get("CIERI_BEST_OF_N", "1")))  # >1 enables Best-of-N sf check fallback
 CONSISTENCY_N = max(1, int(os.environ.get("CIERI_CONSISTENCY", "1")))  # >1 enables majority vote on math/logic
 DEEP_DEBATE = os.environ.get("CIERI_DEEP_DEBATE", "0").strip() in {"1", "true", "yes"}  # 3-stage Proposer->Critic->Judge
+AUTO_RUN = os.environ.get("CIERI_AUTO_RUN", "1").strip().lower() not in {"0", "false", "no", "off"}  # run verified programs
+MAX_REQUEST_BYTES = 16 * 1024 * 1024  # one request line (history + up to 4 images)
 GEN_CFG = json.loads((MODEL_DIR / "generation_config.json").read_text(encoding="utf-8"))
 EOS_IDS = GEN_CFG["eos_token_id"] if isinstance(GEN_CFG["eos_token_id"], list) else [GEN_CFG["eos_token_id"]]
 # Lower temperature keeps the model precise; optimal top_k/top_p ensures fast GPU tensor execution
@@ -130,8 +138,8 @@ Salivo language notes (follow accurately; do NOT copy-paste this list verbatim):
 - One stream import per module naming the type and every symbol you call (NEVER write `import` before `><`): `><salivo.std.core::{outln};`.
 - Entry point: `pub func main() -> int { ... return 0; }`.
 - Variables and loops (NO `var`, NO `:=`, NO `for x in range(...)`): use `let mut i = 0; while (i < n) { ... i = i + 1; }` or `int i = 0; while (i < n) { ... i = i + 1; }`.
-- Structs use C-style fields (`pub struct Point { int x; int y; }`, instances `Point { x: 1, y: 2 }`) and PascalCase names with NO underscores. Enums: `pub enum Mode { Fast, Slow }`, used as `Mode::Fast`.
-- Dynamic vectors live in `salivo.std.collections` — ALWAYS import `Vec` AND every helper you call together: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`. Important: `push` takes `Vec` by value and RETURNS the updated `Vec`, so always write `v = push(v, 10);` (never `push(&mut v, 10);`).
+- Structs use C-style fields (`pub struct Point { int x; int y; }`, instances `Point { x: 1, y: 2 }`) and PascalCase names with NO underscores. Enums: `pub enum Mode { Fast, Slow }` (no `;` after the closing brace of any enum/struct/trait/impl), used as `Mode::Fast`.
+- Dynamic vectors live in `salivo.std.collections` — ALWAYS import `Vec` AND every helper you call together: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`. Declare them typed: `let mut v: Vec<int> = vecNew();`. Important: `push` takes `Vec` by value and RETURNS the updated `Vec`, so always write `v = push(v, 10);` (never `push(&mut v, 10);`). Read elements into a typed binding: `let x: int = get(v, i);` (an untyped `let x = get(v, i);` passes sf check but does not build).
 - Math helpers like `abs` live in `salivo.std.math` (`><salivo.std.math::{abs};`), not `core`.
 - String interpolation uses `$"Total: {count:str}"` (only simple variable names inside `{}`; assign expressions to a variable first). `outln` prints strings.
 - Cleanup uses `impl Drop for T { func drop(self) { ... } }`. Errors use postfix `?` on `Result`/`Option`.
@@ -148,7 +156,7 @@ SALIVO_CODE_RULES = (
     "NO `++` or `--` operators (write `i = i + 1;` or `i += 1;`). "
     "Declare every reassigned variable or loop counter as `let mut` (e.g. `let mut i = 0; let mut sum = 0;`), "
     "and prefer `while` loops (`let mut i = 0; while (i < n) { ... i = i + 1; }`) over `for (let i = ...)` loops. "
-    "Assign `v = push(v, x);`, print integers with `let val = get(v, i); outln($\"{val:str}\");`, "
+    "Assign `v = push(v, x);`, print integers with `let val: int = get(v, i); outln($\"{val:str}\");` (always type a `get` binding), "
     "use no `for ... in`, no `&mut`, no `var`, no `:=`, "
     "and follow the code with a brief, clear explanation of how it works."
 )
@@ -229,11 +237,12 @@ def search_query(request):
 
 URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 MODEL_TOOLS = [tools.TOOLS[name][1] for name in ("calculator", "current_time", "web_search", "remember", "check_salivo")]
-AGENT_TOOLS = [tools.TOOLS[name][1] for name in ("repo_map", "list_files", "read_file", "search_code", "patch_file", "run_salivo", "git_command", "run_shell")]
+AGENT_TOOLS = [tools.TOOLS[name][1] for name in ("repo_map", "list_files", "read_file", "search_code", "patch_file", "write_file", "run_salivo", "git_command", "run_shell")]
 MEDIA_TOOLS = [tools.TOOLS[name][1] for name in ("generate_pdf", "render_html_image", "render_animation_or_video")]
 MEDIA_HINT = re.compile(r"\b(pdf|export pdf|generate pdf|create pdf|render image|png|animation|animated|gif|clip|video|mp4|movie)\b", re.I)
 PATCH_HINT = re.compile(
     r"\b(patch|edit|modify|update|replace in|list files|repo map|read file|inspect|search code|find in repo|run salivo|execute salivo|"
+    r"create (a |the |new )?file|write (a |the |new |to )?file|new file|save (it |this )?(to|as)|"
     r"git\b|commit|branch|diff|status|terminal|shell|run command|execute command)\b"
     r"[^\n]{0,60}(\.(sal|py|js|mjs|ts|json|css|html|rs|md)\b|workspace|repo|project|file|salivo|status|diff|log|commit|branch|command|shell|terminal)?", re.I)
 MAX_TOOL_STEPS = 5
@@ -982,6 +991,10 @@ def tool_event(name, arguments, result):
 SALIVO_BLOCK = re.compile(r"```(?:salivo|sal)?\s*\n(.*?)```", re.S)
 
 
+DECL_SEMI = re.compile(r"^\s*(pub\s+)?(enum|struct|trait)\b.*\}\s*;\s*$")
+ARM_ARROW = re.compile(r"^(\s*(?:[\w:.]+(?:\s*\([^)]*\))?|\d+|_|\"[^\"]*\")\s*)->")  # `Mode::Fast ->`, `0 ->`, `_ ->`
+
+
 def autofix_salivo(code: str, error_msg: str) -> tuple[str, list[str]]:
     """Apply strictly mechanical fixes reported verbatim by the Salivo compiler (`let mut`, `++`/`--`)."""
     lines = code.splitlines()
@@ -1008,6 +1021,18 @@ def autofix_salivo(code: str, error_msg: str) -> tuple[str, list[str]]:
             if updated != orig:
                 lines[lno - 1] = updated
                 applied.append(f"line {lno}: `{op}` → `{repl}`")
+    # 3. A `;` after the closing brace of an enum/struct/trait declaration: "Expected expression, but found Semicolon"
+    for m in re.finditer(r"Line\s+(\d+), Col \d+: UnexpectedToken \{[^}]*found: \"Semicolon\"", error_msg):
+        lno = int(m.group(1))
+        if 1 <= lno <= len(lines) and DECL_SEMI.match(lines[lno - 1]):
+            lines[lno - 1] = re.sub(r"\}\s*;\s*$", "}", lines[lno - 1])
+            applied.append(f"line {lno}: removed `;` after the declaration's `}}`")
+    # 4. Match arms written `Pattern -> value` instead of `Pattern => value`: "Expected FatArrow, but found Arrow"
+    if 'expected: "FatArrow", found: "Arrow"' in error_msg:
+        for i, line in enumerate(lines):
+            if ARM_ARROW.match(line) and "func " not in line:
+                lines[i] = ARM_ARROW.sub(r"\1=>", line, count=1)
+                applied.append(f"line {i + 1}: match arm `->` → `=>`")
     return "\n".join(lines), applied
 
 
@@ -1023,6 +1048,92 @@ def salivo_code(answer):
     return None
 
 
+MAIN_FN = re.compile(r"\bpub\s+func\s+main\s*\(")
+VERIFIED = ("ok", "ok_unrun")
+
+
+def verify_salivo(code):
+    """(status, message, run_result). status: ok (checked and ran, exit 0) | ok_unrun (passes sf check, not run)
+    | check (sf check failed) | run (failed to build or run in the sandbox) | blocked (sandbox policy)."""
+    chk = tools.check_salivo(code)
+    if "Sandbox Security Violation" in chk:
+        return "blocked", chk, None
+    if not chk.startswith("OK"):
+        return "check", chk, None
+    if not AUTO_RUN:
+        return "ok_unrun", "auto-run is off (CIERI_AUTO_RUN=0)", None
+    if not MAIN_FN.search(code):
+        return "ok_unrun", "no `pub func main`", None
+    run = tools.sandboxed_run_salivo(code)
+    if run["status"] == "OK":
+        return "ok", run["message"], run
+    if run["status"] == "BLOCKED":
+        return "ok_unrun", "it uses a capability the sandbox denies (network, registry, services, GPU or UI)", run
+    if run["status"] == "UNAVAILABLE":
+        return "ok_unrun", run["message"].splitlines()[0], run
+    return "run", f"{run['status']}: {run['message']}", run
+
+
+def verify_note(status, message, run=None):
+    if status == "ok":
+        out = " ".join((run or {}).get("stdout", "").split())
+        shown = f"; output: {out[:160]}{'...' if len(out) > 160 else ''}" if out else ""
+        return f"<note>Verified: passes sf check and ran in the sandbox (Kiln build, exit 0){shown}</note>"
+    if status == "ok_unrun":
+        return f"<note>Passes sf check; not run: {message}</note>"
+    if status == "blocked":
+        return "<note>Blocked by the sandbox policy: the code asked for prohibited hardware/system access</note>"
+    return None
+
+
+def compiler_hints(result):
+    """Targeted repair hints: real stdlib names for unknown symbols, exact `let mut` line fixes, `++`/`--`."""
+    hints = stdlib_rag.suggest_fixes(result)
+    if "expected 'Vec<T>'" in result:
+        hints.append("Import `Vec` AND every helper you call in the same line: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`.")
+    if "declared immutable" in result:
+        exact_fixes = []
+        for lm in re.finditer(r"Line\s+(\d+)[^\n]*declared immutable: declare it 'let mut (\w+)'[^\n]*\n\s*-->\s*([^\n]+)", result):
+            lno, var, src_line = lm.group(1), lm.group(2), lm.group(3).strip()
+            if re.search(rf"\blet\s+{re.escape(var)}\b", src_line):  # also inside `for (let x = ...)` headers
+                fixed_line = re.sub(rf"\blet\s+{re.escape(var)}\b", f"let mut {var}", src_line)
+                exact_fixes.append(f"Line {lno}: replace `{src_line}` with `{fixed_line}`")
+        hints.append("Apply ALL of these exact line fixes:\n  " + "\n  ".join(exact_fixes) if exact_fixes else
+                     "Change EVERY flagged `let x =` (including inside `for (let x = ...)` headers) to `let mut x =`. Check every line number listed above.")
+    if 'expected: "FatArrow", found: "Arrow"' in result:
+        hints.append("Match arms use `=>`, not `->`: `Mode::Fast => 1,`.")
+    if 'found: "Semicolon"' in result:
+        hints.append("No `;` after the closing `}` of an `enum`, `struct`, `trait` or `impl` block: write `pub enum Mode { Fast, Slow }`.")
+    if "'++' is not supported" in result or "'--' is not supported" in result:
+        hints.append("Salivo does NOT support `++` or `--`. Replace every `i++` with `i += 1` or `i = i + 1` (and `i--` with `i -= 1` or `i = i - 1`).")
+    if not hints and ("no symbol" in result or "Undeclared" in result):
+        hints.append("Remove non-existent symbols from imports and use exact Salivo stdlib names (`Vec, vecNew, push, get, set, veclen`).")
+    if "panic:" in result:
+        hints.append("The program panicked at run time: check divisions by zero, out-of-range indexes and unwraps of empty values.")
+    if result.startswith("TIMEOUT"):
+        hints.append("The program did not finish in time: check every loop advances its counter, and do not read input.")
+    return hints
+
+
+def repair_message(status, result, attempt, earlier):
+    """The user turn that sends a failed verification back to the model."""
+    if status == "blocked":
+        return (f"The Salivo sandbox blocked that code:\n{result}\n"
+                "Rewrite the program to be completely safe without direct hardware access, raw disk handles, or destructive system calls.")
+    head = ("The program passed sf check but failed when built and run in the sandbox" if status == "run"
+            else "The Salivo compiler rejected that code")
+    hints = compiler_hints(result)
+    hint_block = ("\nHint:\n- " + "\n- ".join(hints)) if hints else ""
+    history = ("\nEarlier drafts failed with:\n- " + "\n- ".join(earlier)) if earlier else ""
+    return (f"{head} (repair attempt {attempt}/{MAX_SALIVO_FIXES}):\n{result}{hint_block}{history}\n"
+            "Analyze the root cause briefly, then reply with the corrected complete program.")
+
+
+def first_error(result):
+    lines = [l.strip() for l in result.splitlines() if l.strip() and not l.strip().startswith(("-->", "Compile errors", "Semantic Error"))]
+    return (lines[0] if lines else result.strip())[:160]
+
+
 def stream_step(ids, think, overrides, tools_on=True, stop=None):
     """One model pass. Yields visible text; returns the full raw text.
     Text that may be a tool call is held back so raw JSON never flashes in the chat."""
@@ -1036,15 +1147,13 @@ def stream_step(ids, think, overrides, tools_on=True, stop=None):
         for chunk in stream:
             text += chunk["choices"][0]["text"]
             start = text.find("</think>") + len("</think>") if think else 0
-            if think and start < len("</think>"):
-                hold = len(text)  # still reasoning
-            else:
-                hold = len(text)
-                if True:  # possible tool calls are held back even with tools off: they are never shown as text
-                    for m in re.finditer(r"\{|```", text[max(start, sent):]):
-                        if could_be_tool_call(text[max(start, sent) + m.start():]):
-                            hold = max(start, sent) + m.start()
-                            break
+            hold = len(text)
+            if not (think and start < len("</think>")):  # while reasoning everything streams
+                # possible tool calls are held back even with tools off: they are never shown as text
+                for m in re.finditer(r"\{|```", text[max(start, sent):]):
+                    if could_be_tool_call(text[max(start, sent) + m.start():]):
+                        hold = max(start, sent) + m.start()
+                        break
             if hold > sent:
                 yield text[sent:hold]
                 sent = hold
@@ -1099,8 +1208,12 @@ def run_deep_debate(messages, request, research, web_used, teacher, overrides):
     compile_note = ""
     code = salivo_code(prop_ans) if is_code else None
     if code:
-        chk = tools.check_salivo(code)
-        compile_note = f"\n\nDeterministic Kiln compiler check on the draft:\n{chk}"
+        status, result, _ = verify_salivo(code)
+        verdict = "verified" if status in VERIFIED else "FAILED verification"
+        compile_note = f"\n\nDeterministic check of the draft (sf check, then Kiln build + sandboxed run) {verdict}:\n{result}"
+        hints = compiler_hints(result) if status not in VERIFIED else []
+        if hints:
+            compile_note += "\nHints:\n- " + "\n- ".join(hints)
 
     yield "<note>Deep Debate mode: Round 3/3 (Judge synthesizing final answer)</note>\n"
     judge_msgs = list(messages) + [
@@ -1116,8 +1229,8 @@ def run_deep_debate(messages, request, research, web_used, teacher, overrides):
     judge_ans = judge_raw.split("</think>")[-1].strip()
     final_code = salivo_code(judge_ans) if is_code else None
     if final_code:
-        final_chk = tools.check_salivo(final_code)
-        yield f"<note>{'Compiles safely in sandbox (sf check)' if final_chk.startswith('OK') else 'Still fails sf check: review before use'}</note>"
+        status, result, run = verify_salivo(final_code)
+        yield verify_note(status, result, run) or f"<note>Still fails verification: {first_error(result)}</note>"
 
 
 def generate(history, think=True, research=False, web=False, images=(), teacher=True, **overrides):
@@ -1200,7 +1313,7 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
     searches = links or ([search_query(request)[:300]] if wants_search else [])
     web_used = False
     for query in searches:
-        result = tools.web_search(query, deep=research)
+        result = tools.web_search(query, deep=research, allow_private=query in links)  # only links the user typed may be local
         yield tool_event("web_search", {"query": query}, result)
         if is_web_search_ok(result):
             web_used = True
@@ -1210,6 +1323,7 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
             messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": query}}}]},
                          {"role": "tool", "content": f"Search unavailable ({result[:120]}). Answer the user directly from your own knowledge without inventing URLs or placeholder citations."}]
     fixes, tools_on, last_result = 0, not searches and not expression, ""  # with results in hand the model only answers
+    repair_at, failed = None, []  # index of the latest repair pair in `messages`; one line per failed draft
     seen = {json.dumps({"name": "web_search", "arguments": {"query": q}}, sort_keys=True) for q in searches}
     best_of_n = max(1, int(overrides.pop("best_of_n", BEST_OF_N)))
     consistency_n = max(1, int(overrides.pop("consistency", CONSISTENCY_N)))
@@ -1307,84 +1421,63 @@ def generate(history, think=True, research=False, web=False, images=(), teacher=
                 yield "\n\n" + retry_text.strip()
                 answer = retry_text
                 text = retry_text
-        # Explicit code-writing requests compile-check Salivo code; pure teaching/follow-up turns stay conversational
+        # Explicit code-writing requests verify Salivo code (check, then build + sandboxed run); teaching turns stay conversational
         code = salivo_code(answer) if (WRITE_CODE_HINT.search(request) and not OTHER_LANG_HINT.search(request)) else None
         if code:
-            result = tools.check_salivo(code)
-            if result.startswith("OK"):
-                yield "<note>Compiles safely in sandbox (sf check)</note>"
-            elif "Sandbox Security Violation" in result:
-                yield "<note>Blocked by Hardware Sandbox: code attempted prohibited hardware/system access</note>"
-                if fixes < MAX_SALIVO_FIXES and step < MAX_TOOL_STEPS:
-                    fixes += 1
-                    yield tool_event("check_salivo", {}, result)
-                    messages += [{"role": "assistant", "content": answer.strip()},
-                                 {"role": "user", "content": f"The Salivo hardware sandbox intercepted and blocked that code:\n{result}\n"
-                                                             "Rewrite the program to be completely safe without direct hardware access, raw disk handles, or destructive system calls."}]
-                    continue
-            else:
-                # Fast deterministic pass (up to 2 rounds: parser '++' then semantic 'let mut') verified immediately by Kiln
-                cur_code, cur_err, all_applied = code, result, []
-                for _ in range(2):
-                    fixed_code, applied_fixes = autofix_salivo(cur_code, cur_err)
-                    if not applied_fixes:
+            status, result, run = verify_salivo(code)
+            if status == "check":
+                # Deterministic pass first (up to 3 rounds: parser errors such as `;`/`->`/`++` surface one at a time,
+                # then semantic `let mut`), re-verified each time
+                cur_code, cur_status, cur_result, cur_run, applied = code, status, result, run, []
+                for _ in range(3):
+                    fixed_code, fixed = autofix_salivo(cur_code, cur_result)
+                    if not fixed:
                         break
-                    all_applied.extend(applied_fixes)
+                    applied += fixed
                     cur_code = fixed_code
-                    cur_err = tools.check_salivo(cur_code)
-                    if cur_err.startswith("OK"):
-                        yield f"\n\n<note>Auto-fixed ({', '.join(all_applied[:5])}) and verified with Kiln (sf check)</note>\n\n```salivo\n{cur_code}\n```"
-                        return
-                if all_applied and not cur_err.startswith("Sandbox Security Violation"):
-                    code, result = cur_code, cur_err
-                if fixes >= MAX_SALIVO_FIXES or step == MAX_TOOL_STEPS:
-                    # Optional Best-of-N fallback: sample alternative candidates at higher temperature to find one that compiles
-                    found_compiling = False
-                    if best_of_n > 1:
-                        alt_overrides = {**overrides, "temperature": max(0.65, float(overrides.get("temperature", SAMPLING["temperature"])))}
-                        for attempt in range(best_of_n - 1):
-                            alt_ids = build_prompt(messages, think_prefill(request, teacher=teacher), request, research, with_tools=False, web=web_used, teacher=teacher)
-                            alt_raw = "".join(stream_step(alt_ids, True, alt_overrides, False, None))
-                            alt_ans = alt_raw.split("</think>")[-1]
-                            alt_code = salivo_code(alt_ans)
-                            if alt_code:
-                                alt_res = tools.check_salivo(alt_code)
-                                if alt_res.startswith("OK"):
-                                    yield f"\n\n<note>Best-of-{best_of_n} candidate #{attempt + 2} compiled cleanly (sf check)</note>\n\n"
-                                    yield alt_ans.strip()
-                                    found_compiling = True
-                                    break
-                    if not found_compiling:
-                        yield f"<note>Still fails sf check after {fixes} repair round(s): review before use</note>"
-                else:
-                    fixes += 1
-                    yield tool_event("check_salivo", {}, result)
-                    hints = []
-                    if "expected 'Vec<T>'" in result:
-                        hints.append("Import `Vec` AND every helper you call in the same line: `><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};`.")
-                    if "declared immutable" in result:
-                        exact_fixes = []
-                        for lm in re.finditer(r"Line\s+(\d+)[^\n]*declared immutable: declare it 'let mut (\w+)'[^\n]*\n\s*-->\s*([^\n]+)", result):
-                            lno, var, src_line = lm.group(1), lm.group(2), lm.group(3).strip()
-                            if re.search(rf"\bfor\s*\(\s*let\s+{re.escape(var)}\b", src_line):
-                                fixed_line = re.sub(rf"\bfor\s*\(\s*let\s+{re.escape(var)}\b", f"for (let mut {var}", src_line)
-                                exact_fixes.append(f"Line {lno}: replace `{src_line}` with `{fixed_line}`")
-                            elif re.search(rf"\blet\s+{re.escape(var)}\b", src_line):
-                                fixed_line = re.sub(rf"\blet\s+{re.escape(var)}\b", f"let mut {var}", src_line)
-                                exact_fixes.append(f"Line {lno}: replace `{src_line}` with `{fixed_line}`")
-                        if exact_fixes:
-                            hints.append("Apply ALL of these exact line fixes:\n  " + "\n  ".join(exact_fixes))
-                        else:
-                            hints.append("Change EVERY flagged `let x =` (including inside `for (let x = ...)` headers) to `let mut x =`. Check every line number listed above.")
-                    if "'++' is not supported" in result or "'--' is not supported" in result:
-                        hints.append("Salivo does NOT support `++` or `--`. Replace every `i++` with `i += 1` or `i = i + 1` (and `i--` with `i -= 1` or `i = i - 1`).")
-                    if "no such symbol" in result.lower() or "undeclared" in result.lower():
-                        hints.append("Remove unused/non-existent symbols from imports and check exact Salivo stdlib names (`Vec, vecNew, push, get, set, veclen`).")
-                    hint_block = ("\nHint:\n- " + "\n- ".join(hints)) if hints else ""
-                    messages += [{"role": "assistant", "content": answer.strip()},
-                                 {"role": "user", "content": f"The Salivo compiler rejected that code (repair attempt {fixes}/{MAX_SALIVO_FIXES}):\n{result}{hint_block}\n"
-                                                             "Analyze the root cause briefly, then reply with the corrected complete program."}]
-                    continue
+                    cur_status, cur_result, cur_run = verify_salivo(cur_code)
+                    if cur_status != "check":
+                        break
+                if applied and cur_status in VERIFIED:
+                    yield f"\n\n<note>Auto-fixed ({', '.join(applied[:5])})</note>{verify_note(cur_status, cur_result, cur_run)}\n\n```salivo\n{cur_code}\n```"
+                    return
+                if applied and cur_status != "blocked":
+                    code, status, result, run = cur_code, cur_status, cur_result, cur_run
+            # Results go in a <note> after the answer; a tool step is shown only before a repaired answer, so the
+            # text after the last </tool_result> is always the final answer (the UI and eval_reasoning.py rely on it)
+            if status in VERIFIED:
+                yield verify_note(status, result, run)
+            elif fixes < MAX_SALIVO_FIXES and step < MAX_TOOL_STEPS:
+                fixes += 1
+                if status == "blocked":
+                    yield verify_note(status, result)
+                yield tool_event("run_salivo" if run else "check_salivo", {}, result)
+                # Only the latest failed draft stays in context (older wrong drafts anchor a small model);
+                # their errors stay as one line each
+                if repair_at is not None:
+                    del messages[repair_at:repair_at + 2]
+                repair_at = len(messages)
+                messages += [{"role": "assistant", "content": answer.strip()},
+                             {"role": "user", "content": repair_message(status, result, fixes, failed)}]
+                failed.append(first_error(result))
+                continue
+            else:
+                # Optional Best-of-N fallback: sample alternative candidates at higher temperature to find one that verifies
+                found = False
+                if best_of_n > 1:
+                    alt_overrides = {**overrides, "temperature": max(0.65, float(overrides.get("temperature", SAMPLING["temperature"])))}
+                    for attempt in range(best_of_n - 1):
+                        alt_ids = build_prompt(messages, think_prefill(request, teacher=teacher), request, research, with_tools=False, web=web_used, teacher=teacher)
+                        alt_ans = "".join(stream_step(alt_ids, True, alt_overrides, False, None)).split("</think>")[-1]
+                        alt_code = salivo_code(alt_ans)
+                        alt_status, alt_result, alt_run = verify_salivo(alt_code) if alt_code else ("check", "", None)
+                        if alt_status in VERIFIED:
+                            yield f"\n\n<note>Best-of-{best_of_n} candidate #{attempt + 2} verified</note>{verify_note(alt_status, alt_result, alt_run)}\n\n"
+                            yield alt_ans.strip()
+                            found = True
+                            break
+                if not found:
+                    yield f"<note>Still fails verification after {fixes} repair round(s): review before use</note>"
         if web_used and "http" not in answer:  # answers from the web always show where they came from
             sources = web_sources(messages)
             if sources:
@@ -1540,16 +1633,26 @@ def _format_plain(text: str) -> str:
     return re.sub(r"<note>(.*?)</note>", r"\n[\1]", text, flags=re.S)
 
 
+# A browser can reach 127.0.0.1:4242 from any web page; its request starts with an HTTP request line.
+# Real clients (the Salivo backend, CLIs) send JSON or plain text, so HTTP is refused outright.
+HTTP_REQUEST_LINE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+\S+\s+HTTP/\d", re.I)
+
+
 def handle_client(conn):
     try:
         buffer = b""
-        while b"\n" not in buffer:
+        while b"\n" not in buffer and len(buffer) <= MAX_REQUEST_BYTES:
             data = conn.recv(65536)
             if not data:
                 break
             buffer += data
+        if b"\n" not in buffer and len(buffer) > MAX_REQUEST_BYTES:
+            return
         line = buffer.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
         if not line or line.lower() in ("exit", "quit"):
+            return
+        if HTTP_REQUEST_LINE.match(line):
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
 
         if line == "STATUS":
@@ -1563,7 +1666,7 @@ def handle_client(conn):
                 "lora": ACTIVE_META["lora"],
                 "lora_scale": ACTIVE_META["lora_scale"],
                 "context": ACTIVE_META["context"],
-                "permission_level": tools.get_permission_level(),
+                "permission_level": tools.server_permission_level(),  # the ceiling; a request may only ask for less
                 "backend": "kiln",
                 "device": device,
                 "gpu_memory": vram,
@@ -1595,9 +1698,7 @@ def handle_client(conn):
         perm_override = extras.pop("permission_level", None)
         plain = not line.startswith("{")  # terminal clients get readable tool lines instead of UI markers
         with GEN_LOCK:
-            prev_perm = os.environ.get("CIERI_PERMISSION_LEVEL")
-            if perm_override:
-                os.environ["CIERI_PERMISSION_LEVEL"] = perm_override
+            tools.set_request_permission(perm_override)  # clamped to the CIERI_PERMISSION_LEVEL ceiling
             replies = generate(history, think, research, web, images, teacher, **extras)
             link_filter = StreamLinkFilter(history, strict_salivo=salivo_in_context(history[-1]["content"], history))
             try:
@@ -1617,11 +1718,7 @@ def handle_client(conn):
                 pass  # client hung up (Stop button / closed tab)
             finally:
                 replies.close()  # stops llama.cpp at the next token
-                if perm_override:
-                    if prev_perm is None:
-                        os.environ.pop("CIERI_PERMISSION_LEVEL", None)
-                    else:
-                        os.environ["CIERI_PERMISSION_LEVEL"] = prev_perm
+                tools.set_request_permission(None)
     except Exception as e:
         print(f"Error in handle_client: {e}")
     finally:
